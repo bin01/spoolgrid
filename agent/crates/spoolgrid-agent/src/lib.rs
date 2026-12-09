@@ -13,6 +13,7 @@
 
 pub mod blob;
 pub mod config;
+pub mod enroll;
 pub mod protocol;
 pub mod relay_client;
 pub mod scale;

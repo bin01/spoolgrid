@@ -1,7 +1,10 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import type { PrinterCapabilities, PrinterRecord, ScaleReading } from "@spoolgrid/protocol";
-import { Check, ChevronLeft, ChevronRight, Monitor, Palette, Plus, PlugZap, RefreshCw, Scale, ShieldAlert, ShieldCheck, Terminal, Wifi, X } from "lucide-react";
-import { LOCATION_ID, RELAY_WS, STATION_ID } from "../config";
+import { Check, ChevronLeft, ChevronRight, CircleCheck, CloudCog, Monitor, Palette, Plus, PlugZap, RefreshCw, Scale, ShieldAlert, ShieldCheck, Terminal, Wifi, X } from "lucide-react";
+import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, RELAY_WS, STATION_ID } from "../config";
+import type { ControlPlaneView } from "../hooks/useControlPlane";
+import { describeError } from "../lib/api";
+import { control, controlEnrollCommand, isControlOffline, type PairingStatus } from "../lib/controlApi";
 import { TIER_META, protocolLabel, tierForCapabilities, transportLabel } from "../lib/format";
 import {
   PAIRING_CODE_TTL_MS,
@@ -17,7 +20,7 @@ import {
 } from "../lib/setup";
 import { Dialog } from "./Dialog";
 import { useToast } from "./Toaster";
-import { Button, Chip, CopyButton, Label, cx } from "./ui";
+import { Button, Chip, CopyButton, Label, Pill, cx } from "./ui";
 
 const METHODS: Array<{ id: InstallMethod; title: string; blurb: string; icon: ReactNode; tag: string }> = [
   {
@@ -90,6 +93,25 @@ function demoHardware(): DetectedDevice[] {
   ];
 }
 
+interface PairingSession {
+  code: string;
+  expiresAtMs: number;
+  /** `live` = registered on the Control Plane (claimable by `spoolgrid-agent enroll --pair`); `local` = browser-only preview. */
+  source: "live" | "local";
+  enrollCommand?: string;
+}
+
+interface LivePairing {
+  status: PairingStatus;
+  agentId: string | null;
+  lastPollMs: number | null;
+  pollError: string | null;
+}
+
+const PAIRING_POLL_MS = 2_000;
+const INITIAL_LIVE: LivePairing = { status: "pending", agentId: null, lastPollMs: null, pollError: null };
+const localSession = (): PairingSession => ({ code: generatePairingCode(), expiresAtMs: Date.now() + PAIRING_CODE_TTL_MS, source: "local" });
+
 function detectedFromFleet(printers: PrinterRecord[], scale: ScaleReading | null): DetectedDevice[] {
   const devices: DetectedDevice[] = printers.map((p) => ({
     id: p.printer_id,
@@ -115,17 +137,21 @@ export function PrinterSetupModal({
   printers,
   scale,
   now,
+  controlPlane,
 }: {
   open: boolean;
   onClose: () => void;
   printers: PrinterRecord[];
   scale: ScaleReading | null;
   now: number;
+  /** Control Plane reachability; enables live pairing codes. */
+  controlPlane?: Pick<ControlPlaneView, "status" | "recheck">;
 }) {
   const toast = useToast();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [method, setMethod] = useState<InstallMethod>("windows_msi");
-  const [pairing, setPairing] = useState(() => ({ code: generatePairingCode(), issuedAt: Date.now() }));
+  const [pairing, setPairing] = useState<PairingSession>(localSession);
+  const [live, setLive] = useState<LivePairing>(INITIAL_LIVE);
   const [brandName, setBrandName] = useState("Acme WMS");
   const [accentInput, setAccentInput] = useState("#7c5cff");
   const [poweredBy, setPoweredBy] = useState(true);
@@ -139,8 +165,55 @@ export function PrinterSetupModal({
   useEffect(() => {
     if (!open) return;
     setStep(1);
-    setPairing({ code: generatePairingCode(), issuedAt: Date.now() });
+    setPairing(localSession());
+    setLive(INITIAL_LIVE);
   }, [open]);
+
+  // Live codes: poll GET /v1/pairing-codes/:code every 2 s until the agent claims it (or it expires).
+  useEffect(() => {
+    if (!open || pairing.source !== "live" || live.status !== "pending") return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await control.getPairingCode(pairing.code);
+        if (cancelled) return;
+        setLive({ status: res.status, agentId: res.claimed_agent_id ?? null, lastPollMs: Date.now(), pollError: null });
+        if (res.status === "claimed") toast.success(`Paired with ${res.claimed_agent_id ?? "agent"}!`, `${pairing.code} claimed · ${LOCATION_ID} / ${STATION_ID}`);
+      } catch (err) {
+        if (!cancelled) setLive((l) => ({ ...l, lastPollMs: Date.now(), pollError: describeError(err) }));
+      }
+    };
+    void poll();
+    const id = setInterval(() => void poll(), PAIRING_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [open, pairing.source, pairing.code, live.status, toast]);
+
+  const generateLiveCode = async () => {
+    try {
+      const res = await control.createPairingCode({ location_id: LOCATION_ID, station_id: STATION_ID, location_hint: LOCATION_HINT });
+      setPairing({ code: res.code, expiresAtMs: res.expires_at_ms, source: "live", enrollCommand: res.enroll_command });
+      setLive(INITIAL_LIVE);
+      toast.success(`Live pairing code ${res.code}`, "Registered on the Control Plane · single use · 10 min");
+    } catch (err) {
+      setPairing(localSession());
+      setLive(INITIAL_LIVE);
+      if (isControlOffline(err)) {
+        toast.info("Control Plane offline: using a local preview code", `Start workers/control (${CONTROL_HTTP}) for live pairing.`);
+        void controlPlane?.recheck();
+      } else {
+        toast.error("Could not create a live pairing code", describeError(err));
+      }
+    }
+  };
+
+  const newCode = () => {
+    if (pairing.source === "live") return generateLiveCode();
+    setPairing(localSession());
+    setLive(INITIAL_LIVE);
+  };
 
   useEffect(() => {
     if (open && step === 3) setDevices(liveFleet ? detectedFromFleet(printers, scale) : demoHardware());
@@ -148,8 +221,12 @@ export function PrinterSetupModal({
     // (that would wipe the operator's role edits).
   }, [open, step]);
 
-  const remaining = PAIRING_CODE_TTL_MS - (now - pairing.issuedAt);
-  const expired = remaining <= 0;
+  const isLive = pairing.source === "live";
+  const paired = isLive && live.status === "claimed";
+  const remaining = pairing.expiresAtMs - now;
+  const expired = !paired && (remaining <= 0 || (isLive && live.status === "expired"));
+  const controlOnline = controlPlane?.status === "online";
+  const liveEnroll = pairing.enrollCommand?.startsWith("spoolgrid-agent") ? pairing.enrollCommand : controlEnrollCommand(pairing.code);
   const target = { code: pairing.code, locationId: LOCATION_ID, stationId: STATION_ID };
   const wssUrl = weblinkUrl(RELAY_WS, target);
 
@@ -170,7 +247,11 @@ export function PrinterSetupModal({
       style={brandStyle}
       footer={
         <>
-          <span className="text-[11px] text-fg-subtle">Preview: pairing codes here are generated in your browser for demo purposes and are not registered with the relay.</span>
+          <span className="text-[11px] text-fg-subtle">
+            {isLive
+              ? `Live: ${pairing.code} is registered on the Control Plane (${CONTROL_HTTP}) and can be claimed once by spoolgrid-agent.`
+              : "Local preview: this code was generated in your browser and is not registered. Use “Generate Live Pairing Code” with workers/control running."}
+          </span>
           <Button size="sm" variant="ghost" onClick={onClose}>
             Close
           </Button>
@@ -226,13 +307,37 @@ export function PrinterSetupModal({
 
             {step === 2 && (
               <div>
-                <Label>Step 2 · Pair with this code</Label>
-                <div className="mt-3 flex flex-wrap items-center gap-4 rounded-lg border border-ink-700 bg-ink-900 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>Step 2 · Pair with this code</Label>
+                  <div className="flex items-center gap-2">
+                    {isLive ? (
+                      <Pill tone="ok" dot pulse={!paired} title={`Registered on ${CONTROL_HTTP}; claimable by spoolgrid-agent`}>
+                        Live Control Plane
+                      </Pill>
+                    ) : (
+                      <Pill tone="neutral" title={controlOnline ? "Browser-generated preview code; not registered anywhere" : `Control Plane not reachable at ${CONTROL_HTTP}`}>
+                        Local Preview
+                      </Pill>
+                    )}
+                    <Button
+                      size="xs"
+                      variant={isLive ? "ghost" : "secondary"}
+                      icon={<CloudCog className="size-3" />}
+                      onClick={generateLiveCode}
+                      title={controlOnline ? `POST ${CONTROL_HTTP}/v1/pairing-codes` : `Control Plane looks offline (${CONTROL_HTTP}); falls back to a local preview code`}
+                    >
+                      {isLive ? "Regenerate live code" : "Generate Live Pairing Code"}
+                    </Button>
+                  </div>
+                </div>
+                <div className={cx("mt-3 flex flex-wrap items-center gap-4 rounded-lg border bg-ink-900 px-4 py-3", paired ? "border-ok/50" : "border-ink-700")}>
                   <div className="font-mono text-[30px] font-semibold tracking-[0.18em] text-fg num" aria-label={`Pairing code ${pairing.code.split("").join(" ")}`}>
                     {pairing.code}
                   </div>
                   <div className="text-xs text-fg-subtle">
-                    {expired ? (
+                    {paired ? (
+                      <span className="text-ok">Claimed · single use</span>
+                    ) : expired ? (
                       <span className="text-bad">Expired. Generate a new code.</span>
                     ) : (
                       <>
@@ -245,7 +350,7 @@ export function PrinterSetupModal({
                   </div>
                   <div className="ml-auto flex items-center gap-1">
                     <CopyButton value={pairing.code} label="Copy code" />
-                    <Button size="xs" variant="ghost" icon={<RefreshCw className="size-3" />} onClick={() => setPairing({ code: generatePairingCode(), issuedAt: Date.now() })}>
+                    <Button size="xs" variant="ghost" icon={<RefreshCw className="size-3" />} onClick={newCode}>
                       New code
                     </Button>
                   </div>
@@ -261,7 +366,15 @@ export function PrinterSetupModal({
                   </div>
                 ) : (
                   <div className="mt-4 space-y-3">
-                    <CommandBlock label={method === "windows_msi" ? "Silent install (run as admin, or paste into Intune → Win32 app → Install command)" : "Enroll the agent"} value={enrollCommand(method, target)} />
+                    {isLive && method === "cli" ? (
+                      <CommandBlock label="Enroll the agent (claims the code on the Control Plane)" value={liveEnroll} />
+                    ) : (
+                      <CommandBlock
+                        label={method === "windows_msi" ? "Silent install (run as admin, or paste into Intune → Win32 app → Install command)" : "Enroll the agent"}
+                        value={enrollCommand(method, target, isLive ? CONTROL_HTTP : undefined)}
+                      />
+                    )}
+                    {isLive && method === "windows_msi" && <CommandBlock label="Or enroll an existing install from an elevated shell" value={liveEnroll} />}
                     <p className="text-xs leading-relaxed text-fg-subtle">
                       {method === "windows_msi"
                         ? "The MSI installs SpoolGrid Agent as a Windows service, enrolls with the pairing code on first start, then finds USB, WinSpool and network printers on its own."
@@ -270,13 +383,42 @@ export function PrinterSetupModal({
                   </div>
                 )}
 
-                <div className="mt-4 flex items-center gap-2 rounded-md bg-ink-900 px-3 py-2 text-xs text-fg-muted">
-                  <span className="relative inline-flex size-2">
-                    <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: accent }} />
-                    <span className="relative inline-flex size-2 rounded-full" style={{ background: accent }} />
-                  </span>
-                  {liveFleet ? `Agent handshake received: ${printers.length} printer(s) reported.` : "Waiting for the agent handshake…"}
-                </div>
+                {isLive ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={cx("mt-4 flex items-center gap-2 rounded-md px-3 py-2 text-xs", paired ? "bg-ok-soft text-ok ring-1 ring-inset ring-ok/30" : "bg-ink-900 text-fg-muted")}
+                  >
+                    {paired ? (
+                      <>
+                        <CircleCheck className="size-4" />
+                        <span className="font-semibold">Paired with {live.agentId ?? "agent"}!</span>
+                        <span className="text-ok/80">Agent key minted and pushed to edge KV.</span>
+                      </>
+                    ) : expired ? (
+                      <span className="text-bad">Code expired before an agent claimed it.</span>
+                    ) : (
+                      <>
+                        <span className="relative inline-flex size-2">
+                          <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: accent }} />
+                          <span className="relative inline-flex size-2 rounded-full" style={{ background: accent }} />
+                        </span>
+                        Waiting for spoolgrid-agent…
+                        <span className="ml-auto font-mono text-[10.5px] text-fg-subtle">
+                          {live.pollError ? <span className="text-warn">poll failed: {live.pollError}</span> : live.lastPollMs ? `polled ${Math.max(0, Math.round((now - live.lastPollMs) / 1000))}s ago · every 2s` : "polling…"}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-4 flex items-center gap-2 rounded-md bg-ink-900 px-3 py-2 text-xs text-fg-muted">
+                    <span className="relative inline-flex size-2">
+                      <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: accent }} />
+                      <span className="relative inline-flex size-2 rounded-full" style={{ background: accent }} />
+                    </span>
+                    {liveFleet ? `Agent handshake received: ${printers.length} printer(s) reported.` : "Waiting for the agent handshake…"}
+                  </div>
+                )}
               </div>
             )}
 

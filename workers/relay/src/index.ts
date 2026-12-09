@@ -86,9 +86,91 @@ class HttpError extends Error {
   }
 }
 
+type RelayEnv = Env & {
+  BLOBS?: R2Bucket;
+  BLOB_FALLBACK?: KVNamespace;
+};
+
+interface BlobMeta {
+  contentType: string;
+  sha256: string;
+  org_id: string;
+  location_id: string;
+}
+
+async function storeBlob(
+  env: RelayEnv,
+  blobKey: string,
+  bytes: Uint8Array,
+  meta: BlobMeta,
+): Promise<void> {
+  if (env.BLOBS) {
+    await env.BLOBS.put(blobKey, bytes, {
+      httpMetadata: { contentType: meta.contentType },
+      customMetadata: {
+        sha256: meta.sha256,
+        org_id: meta.org_id,
+        location_id: meta.location_id,
+      },
+    });
+    return;
+  }
+  if (env.BLOB_FALLBACK) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await env.BLOB_FALLBACK.put(blobKey, copy.buffer, {
+      expirationTtl: 3600,
+      metadata: meta,
+    });
+    return;
+  }
+  throw new HttpError(
+    SpoolGridErrorCode.INTERNAL_ERROR,
+    "No blob store (R2 BLOBS or KV BLOB_FALLBACK) is configured.",
+    undefined,
+    503,
+  );
+}
+
+async function deleteBlobs(env: RelayEnv, keys: string[]): Promise<void> {
+  if (env.BLOBS) {
+    await env.BLOBS.delete(keys);
+  } else if (env.BLOB_FALLBACK) {
+    await Promise.all(keys.map((k) => env.BLOB_FALLBACK!.delete(k)));
+  }
+}
+
+async function loadBlob(
+  env: RelayEnv,
+  blobKey: string,
+): Promise<{ body: ReadableStream | ArrayBuffer; size: number; contentType: string; sha256?: string; etag?: string } | null> {
+  if (env.BLOBS) {
+    const object = await env.BLOBS.get(blobKey);
+    if (!object) return null;
+    return {
+      body: object.body,
+      size: object.size,
+      contentType: object.httpMetadata?.contentType ?? "application/octet-stream",
+      sha256: object.customMetadata?.sha256,
+      etag: object.httpEtag,
+    };
+  }
+  if (env.BLOB_FALLBACK) {
+    const { value, metadata } = await env.BLOB_FALLBACK.getWithMetadata<BlobMeta>(blobKey, "arrayBuffer");
+    if (!value) return null;
+    return {
+      body: value,
+      size: value.byteLength,
+      contentType: metadata?.contentType ?? "application/octet-stream",
+      sha256: metadata?.sha256,
+    };
+  }
+  return null;
+}
+
 interface RequestContext {
   request: Request;
-  env: Env;
+  env: RelayEnv;
   ctx: ExecutionContext;
   url: URL;
   requestId: string;
@@ -228,7 +310,7 @@ interface PreparedDocument {
  * and handed to agents as a relay-proxied, HMAC-signed `/v1/blobs/:id` path.
  */
 async function prepareDocument(
-  env: Env,
+  env: RelayEnv,
   auth: AuthContext,
   locationId: string,
   source: DocumentSource,
@@ -272,9 +354,11 @@ async function prepareDocument(
 
   const blobKey = `blob_${crypto.randomUUID().replaceAll("-", "")}`;
   const blobSha256 = await sha256Hex(bytes);
-  await env.BLOBS.put(blobKey, bytes, {
-    httpMetadata: { contentType },
-    customMetadata: { sha256: blobSha256, org_id: auth.orgId, location_id: locationId },
+  await storeBlob(env, blobKey, bytes, {
+    contentType,
+    sha256: blobSha256,
+    org_id: auth.orgId,
+    location_id: locationId,
   });
   const signed = await buildSignedBlobPath(blobKey, env.BLOB_SIGNING_SECRET);
   return {
@@ -290,7 +374,7 @@ async function prepareDocument(
 
 function discardBlobs(rc: RequestContext, docs: PreparedDocument[]): void {
   const keys = docs.flatMap((doc) => (doc.prepared.blobKey ? [doc.prepared.blobKey] : []));
-  if (keys.length > 0) rc.ctx.waitUntil(rc.env.BLOBS.delete(keys));
+  if (keys.length > 0) rc.ctx.waitUntil(deleteBlobs(rc.env, keys));
 }
 
 // ---------------------------------------------------------------------------
@@ -419,18 +503,17 @@ async function serveBlob(rc: RequestContext, blobKey: string): Promise<Response>
       "Blob token is missing, invalid, or expired.",
     );
   }
-  const object = await rc.env.BLOBS.get(blobKey);
+  const object = await loadBlob(rc.env, blobKey);
   if (!object) {
     throw new HttpError(SpoolGridErrorCode.BLOB_NOT_FOUND, "Blob not found.");
   }
   const headers = new Headers({
-    "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream",
+    "Content-Type": object.contentType,
     "Content-Length": String(object.size),
-    ETag: object.httpEtag,
     "Cache-Control": "private, no-store",
   });
-  const sha256 = object.customMetadata?.sha256;
-  if (sha256) headers.set("X-Content-SHA256", sha256);
+  if (object.etag) headers.set("ETag", object.etag);
+  if (object.sha256) headers.set("X-Content-SHA256", object.sha256);
   return new Response(object.body, { headers });
 }
 

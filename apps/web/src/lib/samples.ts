@@ -284,7 +284,7 @@ export function rolloReturnRequest(): PrintJobInput {
   };
 }
 
-export function liveZplJobRequest(zpl: string, sourceDpi: 203 | 300): PrintJobInput {
+export function liveZplJobRequest(zpl: string, sourceDpi: 203 | 300, source = "zpl-validator", extraMetadata: Record<string, string> = {}): PrintJobInput {
   return {
     location_id: LOCATION_ID,
     location_hint: LOCATION_HINT,
@@ -294,6 +294,6 @@ export function liveZplJobRequest(zpl: string, sourceDpi: 203 | 300): PrintJobIn
     source: { type: "raw_zpl", data: zpl, source_dpi: sourceDpi },
     auto_transcode: true,
     on_printer_fault: { strategy: "hold_and_notify_operator" },
-    metadata: { source: "zpl-validator" },
+    metadata: { ...extraMetadata, source },
   };
 }

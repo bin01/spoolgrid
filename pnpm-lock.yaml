@@ -131,6 +131,28 @@ importers:
         specifier: ^4.1.0
         version: 4.1.12(@types/node@22.20.7)(vite@8.4.2(@types/node@22.20.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
 
+  workers/control:
+    dependencies:
+      '@spoolgrid/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@cloudflare/vitest-plugin':
+        specifier: ^1.4.0
+        version: 1.11.1(@types/node@22.20.7)(vitest@4.1.12(@types/node@22.20.7)(vite@8.4.2(@types/node@22.20.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)))
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@22.20.7)(vite@8.4.2(@types/node@22.20.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+      wrangler:
+        specifier: ^4.169.0
+        version: 4.172.1(@types/node@22.20.7)(vitest@4.1.12(@types/node@22.20.7)(vite@8.4.2(@types/node@22.20.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)))
+
   workers/relay:
     dependencies:
       '@spoolgrid/protocol':

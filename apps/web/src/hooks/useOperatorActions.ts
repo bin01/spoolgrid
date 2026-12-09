@@ -148,7 +148,8 @@ export function useOperatorActions(view: Pick<RelayView, "upsertJobs" | "refresh
 
       dispatchRollo: () => guard("Rollo job failed", () => submitJob(rolloReturnRequest(), "ZPL → Rollo raster job submitted")),
 
-      printZplLive: (zpl: string, sourceDpi: 203 | 300) => guard("Live print failed", () => submitJob(liveZplJobRequest(zpl, sourceDpi), "Printing live to Bench 04")),
+      printZplLive: (zpl: string, sourceDpi: 203 | 300, source?: string, metadata?: Record<string, string>) =>
+        guard("Live print failed", () => submitJob(liveZplJobRequest(zpl, sourceDpi, source, metadata), "Printing live to Bench 04")),
     };
   }, [toast, upsertJobs, refresh, refreshSim, simReachable, simStatus]);
 }

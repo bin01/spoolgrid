@@ -34,6 +34,11 @@ describe("enrollment commands", () => {
     expect(enrollCommand("cli", target)).toBe("spoolgrid-agent enroll --pair ABC-482 --location loc_nj_3pl_01 --station bench_04");
   });
 
+  it("points live Control Plane codes at the control URL", () => {
+    expect(enrollCommand("cli", target, "http://127.0.0.1:8788")).toBe("spoolgrid-agent enroll --pair ABC-482 --control http://127.0.0.1:8788");
+    expect(enrollCommand("windows_msi", target, "http://127.0.0.1:8788")).toBe("msiexec /i SpoolGridAgent-x64.msi /qn PAIRING_CODE=ABC-482 CONTROL_URL=http://127.0.0.1:8788");
+  });
+
   it("builds the Zebra WebLink WSS endpoint and SGD command", () => {
     const url = weblinkUrl("wss://relay.spoolgrid.io/", target);
     expect(url).toBe("wss://relay.spoolgrid.io/v1/ws/weblink?location_id=loc_nj_3pl_01&station_id=bench_04&pair=ABC-482");

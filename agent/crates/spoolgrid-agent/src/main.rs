@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use label_dsl::{compile_to_svg, compile_to_zpl, Dpi, LabelDocument};
-use spoolgrid_agent::config::{slug, AgentConfig, MaintenanceWindow, ScaleConfig};
+use spoolgrid_agent::config::{AgentConfig, MaintenanceWindow, ScaleConfig};
+use spoolgrid_agent::enroll::{
+    build_config, claim_pairing_code, claim_url, is_insecure_remote, ClaimRequest, EnrollSettings,
+};
 use spoolgrid_agent::protocol::LocationHint;
 use spoolgrid_agent::relay_client::{collect_printers, run_agent, AgentOptions, PrinterBackend};
 use spoolgrid_agent::transports::cups::CupsBackend;
@@ -37,22 +40,33 @@ enum Command {
 
 #[derive(clap::Args)]
 struct EnrollArgs {
+    /// Pairing code from the dashboard (e.g. K7P-492). Fetches the relay,
+    /// location, station and a scoped API key from the control plane, in
+    /// place of --relay/--token/--location/--station
+    #[arg(long, value_name = "CODE", requires = "control")]
+    pair: Option<String>,
+    /// Control plane origin used with --pair, e.g. http://127.0.0.1:8788
+    #[arg(long, value_name = "URL", requires = "pair", env = "SPOOLGRID_CONTROL_URL")]
+    control: Option<String>,
     /// Relay origin, e.g. ws://127.0.0.1:8787 or wss://relay.example.com
-    #[arg(long)]
-    relay: String,
+    #[arg(long, required_unless_present = "pair", conflicts_with = "pair")]
+    relay: Option<String>,
     /// API key used to authenticate with the relay
-    #[arg(long, env = "SPOOLGRID_API_KEY", hide_env_values = true)]
-    token: String,
+    // No `conflicts_with`: a SPOOLGRID_API_KEY left in the environment must
+    // not break --pair, which simply ignores it.
+    #[arg(long, env = "SPOOLGRID_API_KEY", hide_env_values = true, required_unless_present = "pair")]
+    token: Option<String>,
     /// Warehouse location id
-    #[arg(long)]
-    location: String,
+    #[arg(long, required_unless_present = "pair", conflicts_with = "pair")]
+    location: Option<String>,
     /// Packing station id
-    #[arg(long)]
-    station: String,
+    #[arg(long, required_unless_present = "pair", conflicts_with = "pair")]
+    station: Option<String>,
     /// Agent id (defaults to agent-<hostname>)
     #[arg(long)]
     agent_id: Option<String>,
     /// Cloudflare location hint for the warehouse's Durable Object
+    /// (with --pair the control plane supplies it)
     #[arg(long, value_enum, default_value_t = HintArg::Enam)]
     location_hint: HintArg,
     /// Do not advertise printers installed in the OS
@@ -159,70 +173,20 @@ fn init_logging() {
         .init();
 }
 
-fn hostname() -> Option<String> {
-    let from_env = ["HOSTNAME", "COMPUTERNAME"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok());
-    let from_command = || {
-        std::process::Command::new("hostname")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    from_env
-        .or_else(from_command)
-        .map(|h| h.split('.').next().unwrap_or_default().to_string())
-        .filter(|h| !h.is_empty())
+fn load_existing(path: &Path) -> Result<Option<AgentConfig>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    AgentConfig::load(path)
+        .map(Some)
+        .with_context(|| format!("existing config {} is invalid", path.display()))
 }
 
-fn enroll(args: EnrollArgs) -> Result<()> {
-    let existing = if args.config.exists() {
-        Some(
-            AgentConfig::load(&args.config)
-                .with_context(|| format!("existing config {} is invalid", args.config.display()))?,
-        )
-    } else {
-        None
-    };
-    let default_agent_id = {
-        let host = hostname().unwrap_or_else(|| args.station.clone());
-        let mut id = format!("agent-{}", slug(&host));
-        id.truncate(64);
-        id
-    };
+fn write_enrollment(path: &Path, existing: Option<AgentConfig>, settings: EnrollSettings) -> Result<()> {
     let updating = existing.is_some();
-    // Re-enrolling keeps printers, scale and maintenance settings.
-    let config = match existing {
-        Some(previous) => AgentConfig {
-            relay_url: args.relay,
-            api_key: args.token,
-            location_id: args.location,
-            location_hint: args.location_hint.into(),
-            station_id: args.station,
-            agent_id: args.agent_id.unwrap_or(previous.agent_id),
-            discover_os_printers: previous.discover_os_printers && !args.no_discover,
-            ..previous
-        },
-        None => AgentConfig {
-            relay_url: args.relay,
-            api_key: args.token,
-            location_id: args.location,
-            location_hint: args.location_hint.into(),
-            station_id: args.station,
-            agent_id: args.agent_id.unwrap_or(default_agent_id),
-            discover_os_printers: !args.no_discover,
-            maintenance_window: MaintenanceWindow::default(),
-            scales: ScaleConfig::default(),
-            printers: Vec::new(),
-        },
-    };
-    config.save(&args.config)?;
-    println!(
-        "{} {}",
-        if updating { "Updated" } else { "Enrolled" },
-        args.config.display()
-    );
+    let config = build_config(existing, settings);
+    config.save(path)?;
+    println!("{} {}", if updating { "Updated" } else { "Enrolled" }, path.display());
     println!("  relay        {}", config.relay_url);
     println!("  location     {} ({})", config.location_id, config.location_hint.as_str());
     println!("  station      {}", config.station_id);
@@ -230,8 +194,52 @@ fn enroll(args: EnrollArgs) -> Result<()> {
     println!("  api key      (stored, {} characters)", config.api_key.len());
     println!("  printers     {} configured, OS discovery {}", config.printers.len(),
         if config.discover_os_printers { "on" } else { "off" });
-    println!("Start the agent with: spoolgrid-agent run --config {}", args.config.display());
+    println!("Start the agent with: spoolgrid-agent run --config {}", path.display());
     Ok(())
+}
+
+fn enroll(args: EnrollArgs) -> Result<()> {
+    if let Some(code) = &args.pair {
+        let control = args.control.as_deref().context("--pair requires --control <URL>")?;
+        return runtime()?.block_on(enroll_with_pairing_code(code, control, &args));
+    }
+    let (Some(relay), Some(token), Some(location), Some(station)) =
+        (args.relay, args.token, args.location, args.station)
+    else {
+        bail!("--relay, --token, --location and --station are required unless --pair is used");
+    };
+    let existing = load_existing(&args.config)?;
+    write_enrollment(
+        &args.config,
+        existing,
+        EnrollSettings {
+            relay_url: relay,
+            api_key: token,
+            location_id: location,
+            location_hint: args.location_hint.into(),
+            station_id: station,
+            agent_id: args.agent_id,
+            no_discover: args.no_discover,
+        },
+    )
+}
+
+async fn enroll_with_pairing_code(code: &str, control: &str, args: &EnrollArgs) -> Result<()> {
+    // Everything that can fail locally is checked before the code is spent:
+    // a pairing code is single-use, so claiming it and then failing to write
+    // the config would strand the freshly minted key.
+    let request = ClaimRequest::for_this_machine(code, args.agent_id.clone())?;
+    let url = claim_url(control)?;
+    let existing = load_existing(&args.config)?;
+    if is_insecure_remote(&url) {
+        eprintln!(
+            "warning: {control} is plain HTTP; the pairing code and the API key it returns \
+             will cross the network unencrypted. Use https:// outside local development."
+        );
+    }
+    let claim = claim_pairing_code(control, &request).await?;
+    println!("Paired {} with the control plane at {control}", request.code);
+    write_enrollment(&args.config, existing, claim.into_settings(args.no_discover))
 }
 
 async fn discover(args: DiscoverArgs) -> Result<()> {
@@ -434,8 +442,9 @@ fn compile_label(args: CompileLabelArgs) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        // Pure, synchronous commands need no runtime or logger.
+        // Synchronous unless --pair is used, in which case it starts its own runtime.
         Command::Enroll(args) => enroll(args),
+        // Pure, synchronous: needs no runtime or logger.
         Command::CompileLabel(args) => compile_label(args),
         Command::Discover(args) => runtime()?.block_on(discover(args)),
         Command::Run(args) => {

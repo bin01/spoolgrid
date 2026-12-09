@@ -1,0 +1,251 @@
+{
+  "width_in": 4,
+  "height_in": 6,
+  "dpi": 203,
+  "padding_in": 0.1,
+  "variables": {
+    "ship_from_name": "ACME SUPPLY CO",
+    "ship_from_address": "1200 INDUSTRIAL PKWY",
+    "ship_from_city_state_zip": "MEMPHIS, TN 38118",
+    "merchant_name": "ACME SUPPLY CO",
+    "ship_to_name": "AMAZON FC",
+    "ship_to_city_state_zip": "ANYTOWN, ST 12345",
+    "shipment_id": "FBA15K7P492Q",
+    "fba_box_id": "FBA15K7P492QU000002",
+    "fnsku": "X00ABC1234",
+    "sku": "WIDGET-12",
+    "carton_number": "2",
+    "carton_count": "5",
+    "carton_quantity": "24",
+    "sscc": "106141411234567897"
+  },
+  "root": {
+    "type": "box",
+    "direction": "column",
+    "border_pt": 1.5,
+    "children": [
+      {
+        "type": "box",
+        "direction": "row",
+        "height_in": 1,
+        "children": [
+          {
+            "type": "box",
+            "direction": "column",
+            "padding_in": 0.06,
+            "gap_in": 0.025,
+            "width_in": 1.45,
+            "children": [
+              {
+                "type": "text",
+                "content": "SHIP FROM",
+                "font_pt": 6,
+                "bold": true
+              },
+              {
+                "type": "text",
+                "content": "{{ship_from_name}}",
+                "font_pt": 8,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "{{ship_from_address}}",
+                "font_pt": 8,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "{{ship_from_city_state_zip}}",
+                "font_pt": 8,
+                "max_lines": 1
+              }
+            ]
+          },
+          {
+            "type": "divider",
+            "thickness_pt": 1.5
+          },
+          {
+            "type": "box",
+            "direction": "column",
+            "padding_in": 0.06,
+            "gap_in": 0.025,
+            "grow": 1,
+            "children": [
+              {
+                "type": "text",
+                "content": "SHIP TO",
+                "font_pt": 6,
+                "bold": true
+              },
+              {
+                "type": "text",
+                "content": "FBA: {{merchant_name}}",
+                "font_pt": 9,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "{{ship_to_name}}",
+                "font_pt": 12,
+                "bold": true,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "{{ship_to_city_state_zip}}",
+                "font_pt": 8,
+                "max_lines": 1
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "divider",
+        "thickness_pt": 1.5
+      },
+      {
+        "type": "box",
+        "direction": "column",
+        "padding_in": 0.06,
+        "gap_in": 0.06,
+        "grow": 1,
+        "align": "center",
+        "justify": "center",
+        "children": [
+          {
+            "type": "text",
+            "content": "{{shipment_id}}",
+            "font_pt": 16,
+            "bold": true,
+            "max_lines": 1
+          },
+          {
+            "type": "barcode128",
+            "data": "{{fba_box_id}}",
+            "height_in": 0.75,
+            "module_width_dots": 2,
+            "show_text": true
+          }
+        ]
+      },
+      {
+        "type": "divider",
+        "thickness_pt": 1.5
+      },
+      {
+        "type": "box",
+        "direction": "row",
+        "height_in": 0.75,
+        "children": [
+          {
+            "type": "box",
+            "direction": "column",
+            "padding_in": 0.06,
+            "gap_in": 0.025,
+            "grow": 1,
+            "children": [
+              {
+                "type": "text",
+                "content": "FNSKU: {{fnsku}}",
+                "font_pt": 10,
+                "bold": true,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "SKU: {{sku}}",
+                "font_pt": 9,
+                "max_lines": 1
+              },
+              {
+                "type": "text",
+                "content": "QTY: {{carton_quantity}}",
+                "font_pt": 9,
+                "max_lines": 1
+              }
+            ]
+          },
+          {
+            "type": "divider",
+            "thickness_pt": 1.5
+          },
+          {
+            "type": "box",
+            "direction": "column",
+            "padding_in": 0.06,
+            "gap_in": 0.025,
+            "width_in": 1.3,
+            "align": "center",
+            "children": [
+              {
+                "type": "text",
+                "content": "BOX",
+                "font_pt": 6,
+                "bold": true
+              },
+              {
+                "type": "text",
+                "content": "{{carton_number}} OF {{carton_count}}",
+                "font_pt": 14,
+                "bold": true,
+                "max_lines": 1
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "divider",
+        "thickness_pt": 1.5
+      },
+      {
+        "type": "box",
+        "direction": "column",
+        "padding_in": 0.06,
+        "gap_in": 0.05,
+        "grow": 1,
+        "align": "center",
+        "justify": "center",
+        "children": [
+          {
+            "type": "text",
+            "content": "SSCC-18",
+            "font_pt": 7,
+            "bold": true,
+            "align": "center"
+          },
+          {
+            "type": "barcode128",
+            "data": "(00){{sscc}}",
+            "height_in": 0.9,
+            "module_width_dots": 4,
+            "show_text": true,
+            "gs1": true
+          }
+        ]
+      },
+      {
+        "type": "divider",
+        "thickness_pt": 1.5
+      },
+      {
+        "type": "box",
+        "direction": "column",
+        "padding_in": 0.06,
+        "gap_in": 0.025,
+        "children": [
+          {
+            "type": "text",
+            "content": "PLEASE LEAVE THIS LABEL UNCOVERED",
+            "font_pt": 9,
+            "bold": true,
+            "align": "center"
+          }
+        ]
+      }
+    ]
+  }
+}

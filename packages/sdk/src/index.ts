@@ -42,3 +42,13 @@ export type {
   WebhookEventType,
   ZplValidationResult,
 } from "@spoolgrid/protocol";
+
+// Control Plane (orgs, sub-orgs, API keys, pairing, billing, label studio).
+export {
+  ControlPlaneClient,
+  DEFAULT_CONTROL_URL,
+  normalizePairingCode,
+  type ControlPlaneClientOptions,
+} from "./control.js";
+export { COMPLIANCE_STANDARDS, PLAN_TIERS } from "./controlTypes.js";
+export type * from "./controlTypes.js";

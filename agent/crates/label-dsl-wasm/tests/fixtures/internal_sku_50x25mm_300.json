@@ -1,0 +1,52 @@
+{
+  "width_in": 1.969,
+  "height_in": 0.984,
+  "dpi": 300,
+  "padding_in": 0.039,
+  "variables": {
+    "sku": "AB-1044",
+    "description": "SAMPLE ITEM DESCRIPTION",
+    "bin_location": "A-01-01"
+  },
+  "root": {
+    "type": "box",
+    "direction": "column",
+    "padding_in": 0.035,
+    "gap_in": 0.024,
+    "children": [
+      {
+        "type": "text",
+        "content": "{{sku}}",
+        "font_pt": 9.446,
+        "bold": true,
+        "max_lines": 1
+      },
+      {
+        "type": "text",
+        "content": "{{description}}",
+        "font_pt": 5.51,
+        "max_lines": 1
+      },
+      {
+        "type": "box",
+        "direction": "column",
+        "align": "center",
+        "children": [
+          {
+            "type": "barcode128",
+            "data": "{{sku}}",
+            "height_in": 0.315,
+            "module_width_dots": 3,
+            "show_text": false
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "content": "BIN: {{bin_location}}",
+        "font_pt": 5.51,
+        "max_lines": 1
+      }
+    ]
+  }
+}

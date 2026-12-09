@@ -1,0 +1,48 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "spoolgrid-control",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  },
+  "vars": {
+    "ENVIRONMENT": "development",
+    "RELAY_WS_URL": "ws://127.0.0.1:8787",
+    "STRIPE_WEBHOOK_SECRET": "whsec_dev_local_secret"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "spoolgrid-control",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Same namespace id as workers/relay: keys minted or revoked here take
+  // effect on the relay without any sync step.
+  "kv_namespaces": [
+    { "binding": "API_KEYS", "id": "00000000000000000000000000000001" }
+  ],
+  "env": {
+    "production": {
+      "name": "spoolgrid-control",
+      "vars": {
+        "ENVIRONMENT": "production",
+        "RELAY_WS_URL": "wss://spoolgrid-relay.snehal-kumar.workers.dev"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "spoolgrid-control",
+          "database_id": "e82dbfdb-9a8a-4051-8e51-a3891fe2e29e",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "kv_namespaces": [
+        { "binding": "API_KEYS", "id": "d2968c4129b84fc3a2d3498bddcc417e" }
+      ]
+    }
+  }
+}

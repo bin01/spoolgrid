@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/label-dsl", "crates/spoolgrid-agent"]
+members = ["crates/label-dsl", "crates/label-dsl-wasm", "crates/spoolgrid-agent"]
 
 [workspace.package]
 version = "0.1.0"

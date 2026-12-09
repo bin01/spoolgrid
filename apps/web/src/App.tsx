@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Code2, LayoutGrid, ScanBarcode } from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Building2, Code2, LayoutGrid, ScanBarcode, Tag } from "lucide-react";
 import { ApiPlayground } from "./components/ApiPlayground";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { FleetGrid } from "./components/FleetGrid";
@@ -12,26 +12,40 @@ import { QuickDispatch } from "./components/QuickDispatch";
 import { ToastProvider } from "./components/Toaster";
 import { ZplValidator } from "./components/ZplValidator";
 import { cx } from "./components/ui";
+import { useControlPlane } from "./hooks/useControlPlane";
 import { useNow } from "./hooks/useNow";
 import { useOperatorActions } from "./hooks/useOperatorActions";
 import { useRelay } from "./hooks/useRelay";
 import { isHeld, printersFromSim } from "./lib/format";
 
-type TabId = "floor" | "zpl" | "api";
+// Code-split the Control Plane tabs: the packing floor loads without the label compiler.
+const LabelStudio = lazy(() => import("./components/LabelStudio").then((m) => ({ default: m.LabelStudio })));
+const TenantAdmin = lazy(() => import("./components/TenantAdmin").then((m) => ({ default: m.TenantAdmin })));
 
-const TABS: Array<{ id: TabId; label: string; icon: ReactNode; hint: string }> = [
-  { id: "floor", label: "Packing Floor", icon: <LayoutGrid className="size-3.5" />, hint: "Fleet · dispatch · live job inspector" },
-  { id: "zpl", label: "ZPL & GS1-128 Validator", icon: <ScanBarcode className="size-3.5" />, hint: "In-browser compliance checks" },
-  { id: "api", label: "API Playground", icon: <Code2 className="size-3.5" />, hint: "Native API + PrintNode shim" },
+function TabFallback() {
+  return <div className="flex h-64 items-center justify-center text-xs text-fg-subtle">Loading…</div>;
+}
+
+type TabId = "floor" | "zpl" | "api" | "studio" | "tenants";
+
+const TABS: Array<{ id: TabId; label: string; short: string; icon: ReactNode; hint: string }> = [
+  { id: "floor", label: "Packing Floor", short: "Floor", icon: <LayoutGrid className="size-3.5" />, hint: "Fleet · dispatch · live job inspector" },
+  { id: "zpl", label: "ZPL & GS1-128 Validator", short: "ZPL", icon: <ScanBarcode className="size-3.5" />, hint: "In-browser compliance checks" },
+  { id: "api", label: "API Playground", short: "API", icon: <Code2 className="size-3.5" />, hint: "Native API + PrintNode shim" },
+  { id: "studio", label: "Label Studio", short: "Studio", icon: <Tag className="size-3.5" />, hint: "Retail compliance label DSL → native ZPL" },
+  { id: "tenants", label: "Orgs, Keys & Billing", short: "Tenants", icon: <Building2 className="size-3.5" />, hint: "B2B2B sub-orgs · scoped API keys · plan usage" },
 ];
 
+const TAB_IDS = new Set<string>(TABS.map((t) => t.id));
+
 function tabFromHash(): TabId {
-  const h = window.location.hash.replace("#", "");
-  return h === "zpl" || h === "api" ? h : "floor";
+  const h = window.location.hash.replace("#", "").split("?")[0] ?? "";
+  return TAB_IDS.has(h) ? (h as TabId) : "floor";
 }
 
 function Dashboard() {
   const relay = useRelay();
+  const controlPlane = useControlPlane();
   const actions = useOperatorActions(relay);
   const now = useNow(1000);
   const [tab, setTab] = useState<TabId>(tabFromHash);
@@ -88,10 +102,11 @@ function Dashboard() {
         onDropParcel={() => actions.dropParcel()}
         onDisconnectAgent={() => actions.disconnectAgent(6000)}
         onOpenSetup={() => setSetupOpen(true)}
+        controlStatus={controlPlane.status}
       />
 
       <div className="border-b border-ink-700 bg-ink-950">
-        <nav className="mx-auto flex max-w-[1480px] items-center gap-1 px-6" role="tablist" aria-label="Workspace">
+        <nav className="mx-auto flex max-w-[1480px] items-center gap-1 overflow-x-auto px-6 [scrollbar-width:none]" role="tablist" aria-label="Workspace">
           {TABS.map((t) => (
             <button
               key={t.id}
@@ -101,12 +116,13 @@ function Dashboard() {
               title={t.hint}
               onClick={() => selectTab(t.id)}
               className={cx(
-                "relative flex h-10 items-center gap-2 px-3 text-[13px] transition-colors",
+                "relative flex h-10 shrink-0 items-center gap-2 whitespace-nowrap px-3 text-[13px] transition-colors",
                 tab === t.id ? "text-fg" : "text-fg-subtle hover:text-fg-muted",
               )}
             >
               {t.icon}
-              {t.label}
+              <span className="hidden lg:inline">{t.label}</span>
+              <span className="lg:hidden">{t.short}</span>
               {t.id === "floor" && heldJobs.length > 0 && (
                 <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-bad px-1 font-mono text-[10px] font-semibold text-ink-950 num">
                   {heldJobs.length}
@@ -146,6 +162,10 @@ function Dashboard() {
         )}
         {tab === "zpl" && <ZplValidator actions={actions} relayAvailable={relayAvailable} />}
         {tab === "api" && <ApiPlayground upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} />}
+        <Suspense fallback={<TabFallback />}>
+          {tab === "studio" && <LabelStudio actions={actions} relayAvailable={relayAvailable} controlPlane={controlPlane} />}
+          {tab === "tenants" && <TenantAdmin controlPlane={controlPlane} printers={fleet} scaleCount={relay.scale ? 1 : 0} now={now} />}
+        </Suspense>
       </main>
 
       <footer className="mx-auto flex max-w-[1480px] items-center justify-between px-6 pb-6 pt-2 text-[11px] text-fg-faint">
@@ -165,7 +185,7 @@ function Dashboard() {
         onClose={closeDiagnostics}
         onInspectJob={setSelectedJobId}
       />
-      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={fleet} scale={relay.scale} now={now} />
+      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={fleet} scale={relay.scale} now={now} controlPlane={controlPlane} />
     </div>
   );
 }

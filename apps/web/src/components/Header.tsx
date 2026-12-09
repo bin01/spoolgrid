@@ -1,6 +1,7 @@
 import type { ScaleReading } from "@spoolgrid/protocol";
-import { Cpu, MapPin, PlugZap, Unplug } from "lucide-react";
-import { LOCATION_HINT, LOCATION_ID, RELAY_HTTP } from "../config";
+import { CloudCog, Cpu, MapPin, PlugZap, Unplug } from "lucide-react";
+import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, RELAY_HTTP } from "../config";
+import type { ControlStatus } from "../hooks/useControlPlane";
 import { formatRelative } from "../lib/format";
 import type { RelayConnection, SimStatus } from "../lib/types";
 import { ScaleReadout } from "./ScaleReadout";
@@ -50,6 +51,7 @@ export function Header({
   onDropParcel,
   onDisconnectAgent,
   onOpenSetup,
+  controlStatus,
 }: {
   connection: RelayConnection;
   lastSyncMs: number | null;
@@ -61,6 +63,8 @@ export function Header({
   onDisconnectAgent: () => Promise<unknown>;
   /** Opens the white-label <PrinterSetup /> preview. */
   onOpenSetup?: () => void;
+  /** Reachability of the Control Plane (`workers/control`). */
+  controlStatus?: ControlStatus;
 }) {
   const conn = CONNECTION_META[connection];
   const agentState = sim?.connection;
@@ -121,6 +125,24 @@ export function Header({
         </div>
 
         <div className="flex items-center gap-3">
+          {controlStatus && (
+            <div
+              className={cx("hidden items-center gap-1.5 rounded-md border px-2 py-1 md:flex", controlStatus === "online" ? "border-ink-700 bg-ink-900" : "border-dashed border-ink-700")}
+              title={
+                controlStatus === "online"
+                  ? `Control Plane live at ${CONTROL_HTTP}: orgs, keys, pairing, templates`
+                  : controlStatus === "checking"
+                    ? `Probing ${CONTROL_HTTP}/health`
+                    : `Control Plane not reachable at ${CONTROL_HTTP}; Studio and Tenants run as a local preview`
+              }
+            >
+              <CloudCog className={cx("size-3.5", controlStatus === "online" ? "text-fg-muted" : "text-fg-faint")} />
+              <span className={cx("text-[12px]", controlStatus === "online" ? "text-fg" : "text-fg-subtle")}>
+                {controlStatus === "online" ? "Control" : controlStatus === "checking" ? "Control…" : "Control offline"}
+              </span>
+              {controlStatus === "online" && <Dot tone="ok" />}
+            </div>
+          )}
           <ScaleReadout reading={scale} now={now} simReachable={simReachable} onDropParcel={onDropParcel} />
           {onOpenSetup && (
             <Button size="sm" variant="secondary" icon={<PlugZap className="size-3.5" />} onClick={onOpenSetup} title="Preview the embeddable pairing flow for SaaS integrators">

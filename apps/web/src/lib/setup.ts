@@ -42,11 +42,19 @@ export interface EnrollTarget {
   stationId: string;
 }
 
-export function enrollCommand(method: Exclude<InstallMethod, "zebra_weblink">, t: EnrollTarget): string {
+/**
+ * Per-platform enrollment command. With `controlUrl` (a code registered on the Control Plane) the
+ * agent claims the code there and receives its location/station binding, so they aren't repeated.
+ */
+export function enrollCommand(method: Exclude<InstallMethod, "zebra_weblink">, t: EnrollTarget, controlUrl?: string): string {
   if (method === "windows_msi") {
-    return `msiexec /i SpoolGridAgent-x64.msi /qn PAIRING_CODE=${t.code} LOCATION_ID=${t.locationId} STATION_ID=${t.stationId}`;
+    return controlUrl
+      ? `msiexec /i SpoolGridAgent-x64.msi /qn PAIRING_CODE=${t.code} CONTROL_URL=${controlUrl}`
+      : `msiexec /i SpoolGridAgent-x64.msi /qn PAIRING_CODE=${t.code} LOCATION_ID=${t.locationId} STATION_ID=${t.stationId}`;
   }
-  return `spoolgrid-agent enroll --pair ${t.code} --location ${t.locationId} --station ${t.stationId}`;
+  return controlUrl
+    ? `spoolgrid-agent enroll --pair ${t.code} --control ${controlUrl}`
+    : `spoolgrid-agent enroll --pair ${t.code} --location ${t.locationId} --station ${t.stationId}`;
 }
 
 /** WSS endpoint a Zebra Link-OS printer dials directly: no PC, no driver. */

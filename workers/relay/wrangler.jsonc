@@ -23,5 +23,28 @@
     "producers": [
       { "binding": "WEBHOOK_QUEUE", "queue": "spoolgrid-webhooks" }
     ]
+  },
+  "env": {
+    "production": {
+      "name": "spoolgrid-relay",
+      "vars": {
+        "ENVIRONMENT": "production"
+      },
+      "durable_objects": {
+        "bindings": [{ "name": "SITE_RELAY", "class_name": "SiteRelayDO" }]
+      },
+      "kv_namespaces": [
+        { "binding": "API_KEYS", "id": "d2968c4129b84fc3a2d3498bddcc417e" },
+        { "binding": "BLOB_FALLBACK", "id": "5534b0b890ce4a33a4ccc34d8e297ed3" }
+      ],
+      "queues": {
+        "producers": [
+          { "binding": "WEBHOOK_QUEUE", "queue": "spoolgrid-webhooks" }
+        ],
+        "consumers": [
+          { "queue": "spoolgrid-webhooks" }
+        ]
+      }
+    }
   }
 }

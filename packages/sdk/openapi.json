@@ -2,10 +2,10 @@
   "openapi": "3.1.0",
   "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
   "info": {
-    "title": "SpoolGrid Relay API",
+    "title": "SpoolGrid API (Relay + Control Plane)",
     "version": "0.1.0",
     "summary": "Deterministic edge print relay for warehouses: route labels to semantic printer roles with honest device confirmation.",
-    "description": "All `/v1/*` endpoints (except `/health`, `/v1/validate/zpl` and signed blob fetches) require `Authorization: Bearer <api key>`. Every response carries `X-Request-Id`.\n\n**Safe retries:** `POST /v1/jobs`, `POST /v1/bundles` and `POST /compat/printnode/printjobs` honour `Idempotency-Key`. Retry 429/502/503/504 only when you sent one. Reroute, cancel, reprint and RPC calls are never safe to retry blindly.",
+    "description": "Two services share this document:\n\n- **Relay** (`https://relay.spoolgrid.io`, local `:8787`): deterministic edge print routing — jobs, bundles, fleet status, ZPL validation, agent sockets.\n- **Control Plane** (`https://control.spoolgrid.io`, local `:8788`): orgs and B2B2B sub-orgs, API keys, agent pairing, billing and the Retail Compliance Label Studio. Control-plane operations declare their own operation-level `servers`.\n\nBoth expose an unauthenticated `GET /health`. All other `/v1/*` endpoints (except `/v1/validate/zpl`, signed blob fetches and `POST /v1/pairing-codes/claim`) require `Authorization: Bearer <api key>`. Every response carries `X-Request-Id`.\n\n**Safe retries:** `POST /v1/jobs`, `POST /v1/bundles` and `POST /compat/printnode/printjobs` honour `Idempotency-Key`. Retry 429/502/503/504 only when you sent one. Reroute, cancel, reprint and RPC calls are never safe to retry blindly, and neither are control-plane mutations (minting keys, claiming pairing codes, checkouts).",
     "license": {
       "name": "Proprietary",
       "identifier": "LicenseRef-SpoolGrid"
@@ -50,6 +50,26 @@
     },
     {
       "name": "Webhooks"
+    },
+    {
+      "name": "Organizations",
+      "description": "Control plane: orgs, plan limits and B2B2B customer sub-orgs."
+    },
+    {
+      "name": "API keys",
+      "description": "Control plane: scoped live keys with instant edge revocation."
+    },
+    {
+      "name": "Pairing",
+      "description": "Control plane: short-lived single-use agent pairing codes."
+    },
+    {
+      "name": "Billing",
+      "description": "Control plane: plan checkout (Stripe or test-mode preview)."
+    },
+    {
+      "name": "Label Studio",
+      "description": "Control plane: Retail Compliance Label Studio (label DSL generation and templates)."
     }
   ],
   "paths": {
@@ -1119,6 +1139,921 @@
           }
         }
       }
+    },
+    "/v1/org": {
+      "get": {
+        "operationId": "getOrg",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Current org, plan limits, sub-orgs, locations and API key metadata",
+        "responses": {
+          "200": {
+            "description": "Org overview. Never contains API key secrets.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgOverview"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/orgs/sub-orgs": {
+      "post": {
+        "operationId": "createSubOrg",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Create a B2B2B customer sub-org",
+        "description": "Creates a customer warehouse org owned by the caller (`parent_org_id` = caller). Optionally provisions its first location.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSubOrgRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Sub-org (and optional first warehouse location) created.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateSubOrgResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "listSubOrgs",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "List customer sub-orgs",
+        "responses": {
+          "200": {
+            "description": "Sub-orgs owned by the caller.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubOrgListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/api-keys": {
+      "post": {
+        "operationId": "createApiKey",
+        "tags": [
+          "API keys"
+        ],
+        "summary": "Mint a scoped live API key",
+        "description": "Mints `sg_live_<32 hex>` for the caller's org or one of its sub-orgs (`target_org_id`). The SHA-256 hash is written to D1 and to the relay's edge KV, so the key works on every relay immediately.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiKeyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Key minted. `api_key` is the plaintext secret and is returned exactly once.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateApiKeyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "listApiKeys",
+        "tags": [
+          "API keys"
+        ],
+        "summary": "List API key metadata",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "description": "List keys of one of the caller's sub-orgs.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Key metadata (no secrets).",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/api-keys/{key_id}": {
+      "delete": {
+        "operationId": "revokeApiKey",
+        "tags": [
+          "API keys"
+        ],
+        "summary": "Revoke an API key",
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "description": "API key id.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "key_01HZX3"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked. The edge KV entry is deleted in the same request, so relays reject the key immediately.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeApiKeyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/api-keys/{key_id}/revoke": {
+      "post": {
+        "operationId": "revokeApiKeyViaPost",
+        "tags": [
+          "API keys"
+        ],
+        "summary": "Revoke an API key (POST alias)",
+        "description": "Alias of `DELETE /v1/api-keys/{key_id}` for clients that cannot send DELETE.",
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "description": "API key id.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "key_01HZX3"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeApiKeyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/pairing-codes": {
+      "post": {
+        "operationId": "createPairingCode",
+        "tags": [
+          "Pairing"
+        ],
+        "summary": "Create a short-lived agent pairing code",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePairingCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Single-use code valid for 10 minutes.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingCode"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/pairing-codes/claim": {
+      "post": {
+        "operationId": "claimPairingCode",
+        "tags": [
+          "Pairing"
+        ],
+        "summary": "Claim a pairing code (agent enrollment)",
+        "description": "Unauthenticated: the single-use, short-lived code is the credential. Claims are atomic, so two agents racing for one code cannot both succeed.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimPairingCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Claimed. Returns a scoped agent key (shown once) and relay coordinates.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimPairingCodeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/PairingAlreadyClaimed"
+          },
+          "410": {
+            "$ref": "#/components/responses/PairingExpired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/pairing-codes/{code}": {
+      "get": {
+        "operationId": "getPairingCode",
+        "tags": [
+          "Pairing"
+        ],
+        "summary": "Pairing code status (poll for live pairing UI)",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "required": true,
+            "description": "Pairing code (case-insensitive).",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "K7P-492"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current status.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingCodeStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/billing/checkout": {
+      "post": {
+        "operationId": "createBillingCheckout",
+        "tags": [
+          "Billing"
+        ],
+        "summary": "Start a plan checkout",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BillingCheckoutRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stripe Checkout URL, or a test-mode preview URL when Stripe is not configured.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingCheckoutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/studio/generate": {
+      "post": {
+        "operationId": "generateComplianceLabel",
+        "tags": [
+          "Label Studio"
+        ],
+        "summary": "Generate a compliance label DSL document from a routing-guide prompt",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateLabelRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A schema-valid `LabelDocument` with computed GS1 Mod-10 check digits.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateLabelResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/templates": {
+      "get": {
+        "operationId": "listTemplates",
+        "tags": [
+          "Label Studio"
+        ],
+        "summary": "List saved label templates",
+        "responses": {
+          "200": {
+            "description": "Templates of the caller's org.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      },
+      "post": {
+        "operationId": "saveTemplate",
+        "tags": [
+          "Label Studio"
+        ],
+        "summary": "Save a label template",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveTemplateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Saved at version 1.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
+    },
+    "/v1/templates/{template_id}": {
+      "put": {
+        "operationId": "updateTemplate",
+        "tags": [
+          "Label Studio"
+        ],
+        "summary": "Update a label template (bumps version)",
+        "parameters": [
+          {
+            "name": "template_id",
+            "in": "path",
+            "required": true,
+            "description": "Label template id.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "tpl_01HZX3"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTemplateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "deleteTemplate",
+        "tags": [
+          "Label Studio"
+        ],
+        "summary": "Delete a label template",
+        "parameters": [
+          {
+            "name": "template_id",
+            "in": "path",
+            "required": true,
+            "description": "Label template id.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "tpl_01HZX3"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTemplateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "servers": [
+          {
+            "url": "https://control.spoolgrid.io",
+            "description": "Production control plane"
+          },
+          {
+            "url": "http://127.0.0.1:8788",
+            "description": "Local wrangler dev (workers/control)"
+          }
+        ]
+      }
     }
   },
   "webhooks": {
@@ -1383,6 +2318,36 @@
       },
       "InternalError": {
         "description": "`INTERNAL_ERROR`.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "PairingAlreadyClaimed": {
+        "description": "`INVALID_REQUEST` — the pairing code was already claimed by another agent (single use).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "PairingExpired": {
+        "description": "`INVALID_REQUEST` — the pairing code expired. Generate a new one.",
         "headers": {
           "X-Request-Id": {
             "$ref": "#/components/headers/X-Request-Id"
@@ -2749,6 +3714,1006 @@
             "minLength": 1,
             "maxLength": 64,
             "default": "printnode_compat"
+          }
+        }
+      },
+      "PlanTier": {
+        "type": "string",
+        "enum": [
+          "free",
+          "starter",
+          "warehouse",
+          "3pl",
+          "integrator"
+        ]
+      },
+      "ComplianceStandard": {
+        "type": "string",
+        "enum": [
+          "retail_gs1_sscc18",
+          "amazon_fba",
+          "shipping_4x6",
+          "internal_sku"
+        ]
+      },
+      "Org": {
+        "type": "object",
+        "required": [
+          "org_id",
+          "parent_org_id",
+          "name",
+          "plan_tier",
+          "printer_limit",
+          "scale_limit",
+          "monthly_print_limit",
+          "created_at_ms"
+        ],
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "examples": [
+              "org_dev"
+            ]
+          },
+          "parent_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan_tier": {
+            "$ref": "#/components/schemas/PlanTier"
+          },
+          "printer_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scale_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "monthly_print_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "`null` = unlimited."
+          },
+          "stripe_customer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stripe_subscription_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "Location": {
+        "type": "object",
+        "required": [
+          "location_id",
+          "org_id",
+          "name",
+          "location_hint",
+          "timezone",
+          "created_at_ms"
+        ],
+        "properties": {
+          "location_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint"
+          },
+          "timezone": {
+            "type": "string",
+            "examples": [
+              "America/New_York"
+            ]
+          },
+          "maintenance_start_hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "maintenance_end_hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "created_at_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "ApiKey": {
+        "type": "object",
+        "required": [
+          "key_id",
+          "org_id",
+          "label",
+          "key_prefix",
+          "active",
+          "created_at_ms"
+        ],
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "key_prefix": {
+            "type": "string",
+            "examples": [
+              "sg_live_3f7c"
+            ]
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at_ms": {
+            "type": "integer"
+          },
+          "revoked_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "description": "API key metadata. Secrets are never returned after creation."
+      },
+      "PlanSummary": {
+        "type": "object",
+        "required": [
+          "tier",
+          "name",
+          "monthly_price_usd",
+          "printer_limit",
+          "scale_limit",
+          "monthly_print_limit"
+        ],
+        "properties": {
+          "tier": {
+            "$ref": "#/components/schemas/PlanTier"
+          },
+          "name": {
+            "type": "string"
+          },
+          "monthly_price_usd": {
+            "type": "number",
+            "minimum": 0
+          },
+          "printer_limit": {
+            "type": "integer"
+          },
+          "scale_limit": {
+            "type": "integer"
+          },
+          "monthly_print_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "`null` = unlimited."
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "OrgOverview": {
+        "type": "object",
+        "required": [
+          "org",
+          "sub_orgs",
+          "locations",
+          "api_keys",
+          "plans"
+        ],
+        "properties": {
+          "org": {
+            "$ref": "#/components/schemas/Org"
+          },
+          "sub_orgs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Org"
+            }
+          },
+          "locations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Location"
+            }
+          },
+          "api_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiKey"
+            }
+          },
+          "plans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanSummary"
+            }
+          }
+        }
+      },
+      "CreateSubOrgRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "plan_tier": {
+            "$ref": "#/components/schemas/PlanTier"
+          },
+          "location_name": {
+            "type": "string"
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint"
+          }
+        }
+      },
+      "CreateSubOrgResponse": {
+        "type": "object",
+        "required": [
+          "org",
+          "location"
+        ],
+        "properties": {
+          "org": {
+            "$ref": "#/components/schemas/Org"
+          },
+          "location": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Location"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SubOrgListResponse": {
+        "type": "object",
+        "required": [
+          "sub_orgs"
+        ],
+        "properties": {
+          "sub_orgs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Org"
+            }
+          }
+        }
+      },
+      "CreateApiKeyRequest": {
+        "type": "object",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "target_org_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CreateApiKeyResponse": {
+        "type": "object",
+        "required": [
+          "api_key",
+          "key"
+        ],
+        "properties": {
+          "api_key": {
+            "type": "string",
+            "description": "Plaintext secret, returned exactly once.",
+            "examples": [
+              "sg_live_0123456789abcdef0123456789abcdef"
+            ]
+          },
+          "key": {
+            "$ref": "#/components/schemas/ApiKey"
+          }
+        }
+      },
+      "ApiKeyListResponse": {
+        "type": "object",
+        "required": [
+          "api_keys"
+        ],
+        "properties": {
+          "api_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiKey"
+            }
+          }
+        }
+      },
+      "RevokeApiKeyResponse": {
+        "type": "object",
+        "required": [
+          "revoked",
+          "key_id"
+        ],
+        "properties": {
+          "revoked": {
+            "const": true
+          },
+          "key_id": {
+            "type": "string"
+          }
+        }
+      },
+      "CreatePairingCodeRequest": {
+        "type": "object",
+        "required": [
+          "location_id",
+          "station_id"
+        ],
+        "properties": {
+          "location_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "station_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint"
+          }
+        }
+      },
+      "PairingCode": {
+        "type": "object",
+        "required": [
+          "code",
+          "expires_at_ms",
+          "enroll_command"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[A-HJ-NP-Z]{3}-[2-9]{3}$",
+            "examples": [
+              "K7P-492"
+            ]
+          },
+          "expires_at_ms": {
+            "type": "integer"
+          },
+          "enroll_command": {
+            "type": "string",
+            "examples": [
+              "spoolgrid-agent enroll --pair K7P-492 --control http://127.0.0.1:8788"
+            ]
+          }
+        }
+      },
+      "PairingCodeStatus": {
+        "type": "object",
+        "required": [
+          "code",
+          "status",
+          "location_id",
+          "station_id",
+          "expires_at_ms"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "claimed",
+              "expired"
+            ]
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "station_id": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "type": "integer"
+          },
+          "claimed_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "claimed_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ClaimPairingCodeRequest": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "os": {
+            "type": "string"
+          }
+        }
+      },
+      "ClaimPairingCodeResponse": {
+        "type": "object",
+        "required": [
+          "agent_id",
+          "api_key",
+          "relay_url",
+          "location_id",
+          "location_hint",
+          "station_id"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "api_key": {
+            "type": "string",
+            "description": "Scoped agent key, returned exactly once."
+          },
+          "relay_url": {
+            "type": "string",
+            "examples": [
+              "ws://127.0.0.1:8787"
+            ]
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint"
+          },
+          "station_id": {
+            "type": "string"
+          }
+        }
+      },
+      "BillingCheckoutRequest": {
+        "type": "object",
+        "required": [
+          "plan_tier"
+        ],
+        "properties": {
+          "plan_tier": {
+            "$ref": "#/components/schemas/PlanTier"
+          },
+          "success_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "cancel_url": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
+      },
+      "BillingCheckoutResponse": {
+        "type": "object",
+        "required": [
+          "mode",
+          "checkout_url",
+          "plan"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "stripe",
+              "test_preview"
+            ]
+          },
+          "checkout_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/PlanSummary"
+          }
+        }
+      },
+      "LabelDocument": {
+        "type": "object",
+        "required": [
+          "root"
+        ],
+        "properties": {
+          "width_in": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 8.5,
+            "default": 4
+          },
+          "height_in": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 40,
+            "default": 6
+          },
+          "dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ],
+            "default": 203
+          },
+          "padding_in": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0
+          },
+          "variables": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Defaults for `{{var}}` references."
+          },
+          "root": {
+            "$ref": "#/components/schemas/LabelNode"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Flexbox label DSL document, compiled to native ZPL II or SVG by `label-dsl`."
+      },
+      "LabelNode": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/BoxNode"
+          },
+          {
+            "$ref": "#/components/schemas/TextNode"
+          },
+          {
+            "$ref": "#/components/schemas/Barcode128Node"
+          },
+          {
+            "$ref": "#/components/schemas/QrCodeNode"
+          },
+          {
+            "$ref": "#/components/schemas/DividerNode"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "box": "#/components/schemas/BoxNode",
+            "text": "#/components/schemas/TextNode",
+            "barcode128": "#/components/schemas/Barcode128Node",
+            "qr_code": "#/components/schemas/QrCodeNode",
+            "divider": "#/components/schemas/DividerNode"
+          }
+        }
+      },
+      "BoxNode": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "const": "box"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "row",
+              "column"
+            ],
+            "default": "column"
+          },
+          "gap_in": {
+            "type": "number",
+            "minimum": 0
+          },
+          "padding_in": {
+            "type": "number",
+            "minimum": 0
+          },
+          "border_pt": {
+            "type": "number",
+            "minimum": 0
+          },
+          "justify": {
+            "type": "string",
+            "enum": [
+              "start",
+              "center",
+              "end",
+              "space_between",
+              "space_around",
+              "space_evenly"
+            ],
+            "default": "start"
+          },
+          "align": {
+            "type": "string",
+            "enum": [
+              "start",
+              "center",
+              "end",
+              "stretch"
+            ],
+            "default": "stretch"
+          },
+          "grow": {
+            "type": "number",
+            "minimum": 0
+          },
+          "width_in": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "height_in": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LabelNode"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "TextNode": {
+        "type": "object",
+        "required": [
+          "type",
+          "content"
+        ],
+        "properties": {
+          "type": {
+            "const": "text"
+          },
+          "content": {
+            "type": "string",
+            "description": "Supports `{{var}}`; `\\n` forces a break."
+          },
+          "font_pt": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 10
+          },
+          "bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "align": {
+            "type": "string",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ],
+            "default": "left"
+          },
+          "max_lines": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "Barcode128Node": {
+        "type": "object",
+        "required": [
+          "type",
+          "data"
+        ],
+        "properties": {
+          "type": {
+            "const": "barcode128"
+          },
+          "data": {
+            "type": "string",
+            "examples": [
+              "(00){{sscc18}}"
+            ]
+          },
+          "height_in": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 1
+          },
+          "module_width_dots": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "show_text": {
+            "type": "boolean",
+            "default": true
+          },
+          "gs1": {
+            "type": "boolean",
+            "default": false,
+            "description": "Validate as a GS1 element string and encode GS1-128 (FNC1)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "QrCodeNode": {
+        "type": "object",
+        "required": [
+          "type",
+          "data"
+        ],
+        "properties": {
+          "type": {
+            "const": "qr_code"
+          },
+          "data": {
+            "type": "string"
+          },
+          "magnification": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 4
+          }
+        },
+        "additionalProperties": false
+      },
+      "DividerNode": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "const": "divider"
+          },
+          "thickness_pt": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "GenerateLabelRequest": {
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "examples": [
+              "Walmart DC 6021 carton label with PO#, Dept, Carton X of Y, and SSCC-18 barcode"
+            ]
+          },
+          "standard": {
+            "$ref": "#/components/schemas/ComplianceStandard"
+          },
+          "dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          },
+          "retailer": {
+            "type": "string"
+          }
+        }
+      },
+      "GenerateLabelResponse": {
+        "type": "object",
+        "required": [
+          "document",
+          "standard",
+          "warnings",
+          "source"
+        ],
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/LabelDocument"
+          },
+          "standard": {
+            "$ref": "#/components/schemas/ComplianceStandard"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "ai",
+              "deterministic"
+            ]
+          }
+        }
+      },
+      "LabelTemplate": {
+        "type": "object",
+        "required": [
+          "template_id",
+          "org_id",
+          "name",
+          "standard",
+          "dsl_json",
+          "version",
+          "created_at_ms",
+          "updated_at_ms"
+        ],
+        "properties": {
+          "template_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "standard": {
+            "$ref": "#/components/schemas/ComplianceStandard"
+          },
+          "dsl_json": {
+            "type": "string",
+            "description": "Serialized `LabelDocument`."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "created_at_ms": {
+            "type": "integer"
+          },
+          "updated_at_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "TemplateListResponse": {
+        "type": "object",
+        "required": [
+          "templates"
+        ],
+        "properties": {
+          "templates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LabelTemplate"
+            }
+          }
+        }
+      },
+      "TemplateResponse": {
+        "type": "object",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "template": {
+            "$ref": "#/components/schemas/LabelTemplate"
+          }
+        }
+      },
+      "SaveTemplateRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "standard",
+          "dsl_json"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "standard": {
+            "$ref": "#/components/schemas/ComplianceStandard"
+          },
+          "dsl_json": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateTemplateRequest": {
+        "type": "object",
+        "required": [
+          "dsl_json"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dsl_json": {
+            "type": "string"
+          }
+        }
+      },
+      "DeleteTemplateResponse": {
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "const": true
           }
         }
       }
