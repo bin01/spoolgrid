@@ -162,6 +162,8 @@ export function PrinterSetupModal({
   const remaining = pairing ? pairing.expiresAtMs - now : PAIRING_CODE_TTL_MS;
   const expired = !!pairing && !paired && (remaining <= 0 || (isLive && live.status === "expired"));
 
+  const installOrigin = typeof window !== "undefined" ? window.location.origin : "https://spoolgrid-web.snehal-kumar.workers.dev";
+  const installCmd = `curl -fsSL ${installOrigin}/install.sh | sh`;
   const target = { code, locationId: LOCATION_ID, stationId: STATION_ID };
   const enrollCmd =
     isLive && pairing?.enrollCommand?.startsWith("spoolgrid-agent")
@@ -230,8 +232,8 @@ export function PrinterSetupModal({
         {/* Step-by-step instructions tailored to the chosen platform */}
         {method === "cli" && (
           <div className="space-y-4">
-            <StepBlock number={1} title="Install the agent" hint="Requires Rust / Cargo on your Mac or Linux bench">
-              <CommandBox value="cargo install --git https://github.com/bin01/spoolgrid spoolgrid-agent" />
+            <StepBlock number={1} title="Install the agent" hint="Downloads the prebuilt macOS Apple Silicon binary (or builds from source on Linux / Intel)">
+              <CommandBox value={installCmd} />
             </StepBlock>
 
             <StepBlock number={2} title="Pair and start it" hint="Auto-discovers local CUPS, USB, and TCP 9100 printers">
