@@ -1,16 +1,18 @@
-import { Building2, Code2, CreditCard, KeyRound } from "lucide-react";
+import { Building2, Code2, CreditCard, KeyRound, Layers } from "lucide-react";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
 import type { RelayView } from "../hooks/useRelay";
 import { ApiPlayground } from "./ApiPlayground";
+import { EmbedSetupSection } from "./EmbedSetupSection";
 import { ApiKeysSection, CustomerWarehousesSection, PlanUsageSection, PreviewNotice, useOrgOverview } from "./TenantAdmin";
 import { Card, cx } from "./ui";
 
-export type DeveloperSection = "keys" | "quickstart" | "warehouses" | "plan";
+export type DeveloperSection = "keys" | "quickstart" | "warehouses" | "embed" | "plan";
 
 const SECTIONS: Array<{ id: DeveloperSection; label: string; icon: typeof KeyRound }> = [
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "quickstart", label: "Quickstart & Migration", icon: Code2 },
   { id: "warehouses", label: "Customer Warehouses", icon: Building2 },
+  { id: "embed", label: "Embed Setup", icon: Layers },
   { id: "plan", label: "Plan & Usage", icon: CreditCard },
 ];
 
@@ -72,6 +74,8 @@ export function Developers({
         <div className="min-w-0 space-y-5">
           {section === "quickstart" ? (
             <ApiPlayground upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} onInspectJob={onInspectJob} />
+          ) : section === "embed" ? (
+            <EmbedSetupSection printers={relay.printers} scale={relay.scale} />
           ) : !overview ? (
             <Card className="px-6 py-14 text-center text-sm text-muted">Loading account details…</Card>
           ) : (

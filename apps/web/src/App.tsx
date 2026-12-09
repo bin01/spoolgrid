@@ -24,7 +24,7 @@ interface Route {
 }
 
 const DEFAULT_ROUTE: Route = { view: "overview", labelsMode: "studio", devSection: "keys" };
-const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "warehouses", "plan"]);
+const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "warehouses", "embed", "plan"]);
 
 function parseHash(rawHash = window.location.hash): Route {
   const clean = rawHash.replace(/^#\/?/, "").split("?")[0] ?? "";
@@ -191,7 +191,17 @@ function Console() {
 
       <JobDrawer job={selectedJob} printers={relay.printers} actions={actions} now={now} onClose={closeJobDrawer} onInspectPrinter={inspectPrinter} />
       <PrinterDrawer printer={selectedPrinter} jobs={relay.jobs} actions={actions} relayAvailable={relayAvailable} now={now} onClose={closePrinterDrawer} onInspectJob={inspectJob} />
-      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={relay.printers} scale={relay.scale} now={now} controlPlane={controlPlane} />
+      <PrinterSetupModal
+        open={setupOpen}
+        onClose={closeSetup}
+        printers={relay.printers}
+        now={now}
+        controlPlane={controlPlane}
+        onOpenEmbedSetup={() => {
+          setSetupOpen(false);
+          navigate({ view: "developers", labelsMode: "studio", devSection: "embed" });
+        }}
+      />
     </div>
   );
 }
