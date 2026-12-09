@@ -1,16 +1,20 @@
-import { Building2, Code2, CreditCard, KeyRound, Layers } from "lucide-react";
+import { Building2, Code2, CreditCard, KeyRound, Layers, ScanBarcode } from "lucide-react";
+import type { ActiveLocation } from "../config";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
+import type { OperatorActions } from "../hooks/useOperatorActions";
 import type { RelayView } from "../hooks/useRelay";
 import { ApiPlayground } from "./ApiPlayground";
 import { EmbedSetupSection } from "./EmbedSetupSection";
-import { ApiKeysSection, CustomerWarehousesSection, PlanUsageSection, PreviewNotice, useOrgOverview } from "./TenantAdmin";
+import { ApiKeysSection, CustomerWarehousesSection, PlanUsageSection, PreviewNotice, SectionTitle, useOrgOverview } from "./TenantAdmin";
+import { ZplValidator } from "./ZplValidator";
 import { Card, cx } from "./ui";
 
-export type DeveloperSection = "keys" | "quickstart" | "warehouses" | "embed" | "plan";
+export type DeveloperSection = "keys" | "quickstart" | "zpl" | "warehouses" | "embed" | "plan";
 
 const SECTIONS: Array<{ id: DeveloperSection; label: string; icon: typeof KeyRound }> = [
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "quickstart", label: "Quickstart & Migration", icon: Code2 },
+  { id: "zpl", label: "ZPL Validator", icon: ScanBarcode },
   { id: "warehouses", label: "Customer Warehouses", icon: Building2 },
   { id: "embed", label: "Embed Setup", icon: Layers },
   { id: "plan", label: "Plan & Usage", icon: CreditCard },
@@ -20,7 +24,9 @@ const SECTIONS: Array<{ id: DeveloperSection; label: string; icon: typeof KeyRou
 export function Developers({
   section,
   onSectionChange,
+  activeLocation,
   relay,
+  actions,
   relayAvailable,
   controlPlane,
   now,
@@ -28,7 +34,9 @@ export function Developers({
 }: {
   section: DeveloperSection;
   onSectionChange: (section: DeveloperSection) => void;
+  activeLocation: ActiveLocation;
   relay: RelayView;
+  actions: OperatorActions;
   relayAvailable: boolean;
   controlPlane: ControlPlaneView;
   now: number;
@@ -42,7 +50,7 @@ export function Developers({
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-[-0.01em] text-ink">Developers</h1>
-        <p className="mt-1 text-sm text-muted">Manage API keys, test endpoints or PrintNode migration, isolate customer accounts, and track plan usage.</p>
+        <p className="mt-1 text-sm text-muted">Manage API keys, test endpoints or ZPL payloads, isolate customer accounts, and embed setup.</p>
       </div>
 
       <div className="grid grid-cols-1 gap-8 md:grid-cols-[200px_minmax(0,1fr)] md:items-start">
@@ -73,9 +81,16 @@ export function Developers({
 
         <div className="min-w-0 space-y-5">
           {section === "quickstart" ? (
-            <ApiPlayground upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} onInspectJob={onInspectJob} />
+            <ApiPlayground activeLocation={activeLocation} upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} onInspectJob={onInspectJob} />
+          ) : section === "zpl" ? (
+            <div className="space-y-5">
+              <SectionTitle title="Raw ZPL validator">
+                Paste raw ZPL II to verify syntax, inspect GS1-128 barcode check digits, and preview how it rescales between 203 and 300 DPI printheads.
+              </SectionTitle>
+              <ZplValidator actions={actions} relayAvailable={relayAvailable} />
+            </div>
           ) : section === "embed" ? (
-            <EmbedSetupSection printers={relay.printers} scale={relay.scale} />
+            <EmbedSetupSection activeLocation={activeLocation} printers={relay.printers} scale={relay.scale} />
           ) : !overview ? (
             <Card className="px-6 py-14 text-center text-sm text-muted">Loading account details…</Card>
           ) : (

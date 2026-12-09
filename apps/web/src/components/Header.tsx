@@ -1,8 +1,9 @@
 import type { PrinterRecord } from "@spoolgrid/protocol";
-import { FlaskConical, Plus } from "lucide-react";
-import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, RELAY_HTTP } from "../config";
+import { FlaskConical, KeyRound, LogOut, Plus } from "lucide-react";
+import { CONTROL_HTTP, RELAY_HTTP, type ActiveLocation } from "../config";
 import type { ControlStatus } from "../hooks/useControlPlane";
 import type { OperatorActions } from "../hooks/useOperatorActions";
+import type { AuthUser, Org } from "../lib/controlApi";
 import { HEALTH_META, formatRelative, printerPlace } from "../lib/format";
 import type { RelayConnection, SimStatus, Tone } from "../lib/types";
 import { Popover } from "./Popover";
@@ -57,6 +58,10 @@ export function TopBar({
   lastActivityMs,
   now,
   controlStatus,
+  activeLocation,
+  user,
+  org,
+  onLogout,
   sim,
   simReachable,
   printers,
@@ -70,6 +75,10 @@ export function TopBar({
   lastActivityMs: number | null;
   now: number;
   controlStatus: ControlStatus;
+  activeLocation: ActiveLocation;
+  user: AuthUser | null;
+  org: Org | null;
+  onLogout: () => void;
   sim: SimStatus | null;
   simReachable: boolean;
   printers: PrinterRecord[];
@@ -77,6 +86,7 @@ export function TopBar({
   onAddPrinter: () => void;
 }) {
   const conn = CONNECTION[connection];
+  const initials = (user?.name ?? org?.name ?? "S").trim().slice(0, 1).toUpperCase();
   return (
     <header className="sticky top-0 z-30 border-b border-line bg-surface">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center justify-between gap-6 px-8">
@@ -120,7 +130,7 @@ export function TopBar({
                 <HealthRow label="Relay" tone={conn.tone} value={conn.detail} mono={RELAY_HTTP} />
                 <HealthRow label="Control plane" tone={CONTROL[controlStatus].tone} value={CONTROL[controlStatus].label} mono={CONTROL_HTTP} />
                 {simReachable && sim && <HealthRow label="Bench agent" tone={sim.connection === "connected" ? "ok" : sim.connection === "suspended" ? "bad" : "warn"} value={AGENT_COPY[sim.connection]} mono={sim.agent_id} />}
-                <HealthRow label="Warehouse" mono={`${LOCATION_ID} · ${LOCATION_HINT}`} />
+                <HealthRow label="Location" value={activeLocation.name} mono={`${activeLocation.location_id} · ${activeLocation.location_hint}`} />
                 <HealthRow label="Last sync" value={<span className="num">{formatRelative(lastActivityMs, now)}</span>} />
               </dl>
             </div>
@@ -144,6 +154,43 @@ export function TopBar({
           <Button variant="primary" icon={<Plus className="size-4" aria-hidden />} onClick={onAddPrinter} className="ml-1">
             Add printer
           </Button>
+
+          <Popover
+            label="Account"
+            width={240}
+            trigger={(props) => (
+              <button
+                type="button"
+                {...props}
+                aria-label="Account menu"
+                title={user ? `${user.name} (${user.email})` : org?.name ?? "Account"}
+                className="ml-1 inline-flex size-8 items-center justify-center rounded-full border border-line-strong bg-tint text-xs font-semibold text-ink hover:bg-tint-strong"
+              >
+                {user ? initials : <KeyRound className="size-3.5 text-muted" aria-hidden />}
+              </button>
+            )}
+          >
+            {(close) => (
+              <div className="p-2">
+                <div className="px-2.5 py-2">
+                  <div className="truncate text-sm font-medium text-ink">{user?.name ?? org?.name ?? "API key session"}</div>
+                  <div className="truncate text-xs text-muted">{user?.email ?? (org ? `${org.name} · API key` : "Signed in with API key")}</div>
+                </div>
+                <div className="my-1 border-t border-line" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    close();
+                    onLogout();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-muted hover:bg-tint hover:text-ink"
+                >
+                  <LogOut className="size-4" aria-hidden />
+                  Sign out
+                </button>
+              </div>
+            )}
+          </Popover>
         </div>
       </div>
     </header>

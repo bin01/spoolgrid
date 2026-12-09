@@ -1,8 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import { AuthScreen, WarehouseOnboarding } from "./components/AuthScreen";
 import type { DeveloperSection } from "./components/Developers";
 import { TopBar, type ViewId } from "./components/Header";
 import { JobDrawer } from "./components/JobDrawer";
-import type { LabelsMode } from "./components/Labels";
 import { Overview } from "./components/Overview";
 import { PrinterDrawer } from "./components/PrinterDrawer";
 import { PrinterSetupModal } from "./components/PrinterSetupModal";
@@ -11,6 +11,7 @@ import { useControlPlane } from "./hooks/useControlPlane";
 import { useNow } from "./hooks/useNow";
 import { useOperatorActions } from "./hooks/useOperatorActions";
 import { useRelay } from "./hooks/useRelay";
+import { useSession } from "./hooks/useSession";
 import { isHeld } from "./lib/format";
 
 // Code-split Labels (WASM compiler) and Developers so the Overview floor stays fast.
@@ -19,12 +20,11 @@ const Developers = lazy(() => import("./components/Developers").then((m) => ({ d
 
 interface Route {
   view: ViewId;
-  labelsMode: LabelsMode;
   devSection: DeveloperSection;
 }
 
-const DEFAULT_ROUTE: Route = { view: "overview", labelsMode: "studio", devSection: "keys" };
-const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "warehouses", "embed", "plan"]);
+const DEFAULT_ROUTE: Route = { view: "overview", devSection: "keys" };
+const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "zpl", "warehouses", "embed", "plan"]);
 
 function parseHash(rawHash = window.location.hash): Route {
   const clean = rawHash.replace(/^#\/?/, "").split("?")[0] ?? "";
@@ -32,23 +32,24 @@ function parseHash(rawHash = window.location.hash): Route {
 
   if (head === "" || head === "overview" || head === "floor") return DEFAULT_ROUTE;
   if (head === "labels") {
-    return { view: "labels", labelsMode: sub === "validator" ? "validator" : "studio", devSection: "keys" };
+    if (sub === "validator") return { view: "developers", devSection: "zpl" };
+    return { view: "labels", devSection: "keys" };
   }
-  if (head === "studio") return { view: "labels", labelsMode: "studio", devSection: "keys" };
-  if (head === "zpl") return { view: "labels", labelsMode: "validator", devSection: "keys" };
+  if (head === "studio") return { view: "labels", devSection: "keys" };
+  if (head === "zpl") return { view: "developers", devSection: "zpl" };
 
   if (head === "developers") {
-    return { view: "developers", labelsMode: "studio", devSection: DEV_SECTIONS.has(sub) ? (sub as DeveloperSection) : "keys" };
+    return { view: "developers", devSection: DEV_SECTIONS.has(sub) ? (sub as DeveloperSection) : "keys" };
   }
-  if (head === "api") return { view: "developers", labelsMode: "studio", devSection: "quickstart" };
-  if (head === "tenants") return { view: "developers", labelsMode: "studio", devSection: "keys" };
+  if (head === "api") return { view: "developers", devSection: "quickstart" };
+  if (head === "tenants") return { view: "developers", devSection: "keys" };
 
   return DEFAULT_ROUTE;
 }
 
 function hashFor(route: Route): string {
   if (route.view === "overview") return "#overview";
-  if (route.view === "labels") return route.labelsMode === "validator" ? "#labels/validator" : "#labels";
+  if (route.view === "labels") return "#labels";
   return route.devSection === "keys" ? "#developers" : `#developers/${route.devSection}`;
 }
 
@@ -57,7 +58,8 @@ function ViewFallback() {
 }
 
 function Console() {
-  const relay = useRelay();
+  const session = useSession();
+  const relay = useRelay(session.activeLocation, session.token);
   const controlPlane = useControlPlane();
   const now = useNow(1000);
 
@@ -100,6 +102,7 @@ function Console() {
         if (prev.view !== next.view) {
           setSelectedPrinterId(null);
           setSelectedJobId(null);
+          setSetupOpen(false);
         }
         return next;
       });
@@ -115,13 +118,9 @@ function Console() {
     window.history.replaceState(null, "", url);
   }, []);
 
-  const setLabelsMode = useCallback(
-    (labelsMode: LabelsMode) => navigate({ ...route, view: "labels", labelsMode }),
-    [navigate, route],
-  );
   const setDevSection = useCallback(
-    (devSection: DeveloperSection) => navigate({ ...route, view: "developers", devSection }),
-    [navigate, route],
+    (devSection: DeveloperSection) => navigate({ view: "developers", devSection }),
+    [navigate],
   );
 
   const relayAvailable = relay.connection === "live" || relay.connection === "polling";
@@ -141,6 +140,24 @@ function Console() {
   const closePrinterDrawer = useCallback(() => setSelectedPrinterId(null), []);
   const closeSetup = useCallback(() => setSetupOpen(false), []);
 
+  if (session.status === "loading") {
+    return (
+      <div className="flex min-h-full items-center justify-center bg-canvas text-sm text-muted">
+        Loading workspace…
+      </div>
+    );
+  }
+
+  if (session.status === "signed_out") {
+    return <AuthScreen session={session} />;
+  }
+
+  if (!session.activeLocation) {
+    return <WarehouseOnboarding session={session} />;
+  }
+
+  const activeLocation = session.activeLocation;
+
   return (
     <div className="flex min-h-full flex-col bg-canvas text-ink">
       <TopBar
@@ -150,6 +167,10 @@ function Console() {
         lastActivityMs={lastActivityMs}
         now={now}
         controlStatus={controlPlane.status}
+        activeLocation={activeLocation}
+        user={session.user}
+        org={session.org}
+        onLogout={() => void session.logout()}
         sim={relay.sim}
         simReachable={relay.simReachable}
         printers={relay.printers}
@@ -160,6 +181,11 @@ function Console() {
       <main className="mx-auto w-full max-w-[1200px] flex-1 px-8 py-8">
         {route.view === "overview" && (
           <Overview
+            activeLocation={activeLocation}
+            locations={session.locations}
+            canCreateLocation={!session.offlineFallback}
+            onSelectLocation={session.selectLocation}
+            onCreateLocation={session.createLocation}
             relay={relay}
             actions={actions}
             now={now}
@@ -172,14 +198,14 @@ function Console() {
         )}
 
         <Suspense fallback={<ViewFallback />}>
-          {route.view === "labels" && (
-            <Labels mode={route.labelsMode} onModeChange={setLabelsMode} actions={actions} relayAvailable={relayAvailable} controlPlane={controlPlane} />
-          )}
+          {route.view === "labels" && <Labels actions={actions} relayAvailable={relayAvailable} controlPlane={controlPlane} />}
           {route.view === "developers" && (
             <Developers
               section={route.devSection}
               onSectionChange={setDevSection}
+              activeLocation={activeLocation}
               relay={relay}
+              actions={actions}
               relayAvailable={relayAvailable}
               controlPlane={controlPlane}
               now={now}
@@ -194,12 +220,13 @@ function Console() {
       <PrinterSetupModal
         open={setupOpen}
         onClose={closeSetup}
+        location={activeLocation}
         printers={relay.printers}
         now={now}
         controlPlane={controlPlane}
         onOpenEmbedSetup={() => {
           setSetupOpen(false);
-          navigate({ view: "developers", labelsMode: "studio", devSection: "embed" });
+          navigate({ view: "developers", devSection: "embed" });
         }}
       />
     </div>

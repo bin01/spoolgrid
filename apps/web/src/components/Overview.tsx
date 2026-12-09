@@ -1,16 +1,38 @@
-import type { PrinterRecord, ScaleReading } from "@spoolgrid/protocol";
-import { ChevronDown, Shield, ShieldCheck, Stethoscope } from "lucide-react";
-import { LOCATION_NAME } from "../config";
+import { useState } from "react";
+import { LocationHintSchema, type LocationHint, type PrinterRecord, type ScaleReading } from "@spoolgrid/protocol";
+import { Check, ChevronDown, Plus, Shield, ShieldCheck, Stethoscope } from "lucide-react";
+import type { ActiveLocation } from "../config";
 import type { OperatorActions } from "../hooks/useOperatorActions";
 import type { RelayView } from "../hooks/useRelay";
+import { explainError } from "../lib/api";
+import type { OrgLocation } from "../lib/controlApi";
 import { HEALTH_META, isBackupPrinter, isHeld, printerDisplayName, printerRolesLabel, stationLabel, verificationView } from "../lib/format";
+import { guessRegion } from "./AuthScreen";
 import { HoldBanner } from "./HoldBanner";
 import { JobTable } from "./JobTable";
 import { MenuItem, Popover } from "./Popover";
-import { Button, Card, Code, Dot, Empty, RowChevron, buttonClass, cx } from "./ui";
+import { useToast } from "./Toaster";
+import { Button, Card, Code, Dot, Empty, Label, RowChevron, buttonClass, cx, inputClass } from "./ui";
+
+const REGIONS: Array<{ id: LocationHint; label: string }> = [
+  { id: "wnam", label: "Western North America" },
+  { id: "enam", label: "Eastern North America" },
+  { id: "weur", label: "Western Europe" },
+  { id: "eeur", label: "Eastern Europe" },
+  { id: "apac", label: "Asia-Pacific" },
+  { id: "oc", label: "Oceania" },
+  { id: "sam", label: "South America" },
+  { id: "afr", label: "Africa" },
+  { id: "me", label: "Middle East" },
+];
 
 /** The packing floor at rest: who's ready, what's paused, what just printed. */
 export function Overview({
+  activeLocation,
+  locations,
+  canCreateLocation,
+  onSelectLocation,
+  onCreateLocation,
   relay,
   actions,
   now,
@@ -20,6 +42,11 @@ export function Overview({
   onInspectPrinter,
   onAddPrinter,
 }: {
+  activeLocation: ActiveLocation;
+  locations: OrgLocation[];
+  canCreateLocation: boolean;
+  onSelectLocation: (locationId: string) => void;
+  onCreateLocation: (input: { name: string; location_hint: LocationHint }) => Promise<OrgLocation>;
   relay: RelayView;
   actions: OperatorActions;
   now: number;
@@ -37,7 +64,13 @@ export function Overview({
     <div className="space-y-8">
       <div className="flex items-start justify-between gap-6">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-[-0.01em] text-ink">{LOCATION_NAME}</h1>
+          <LocationSwitcher
+            activeLocation={activeLocation}
+            locations={locations}
+            canCreate={canCreateLocation}
+            onSelect={onSelectLocation}
+            onCreate={onCreateLocation}
+          />
           <p className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-muted">
             <span>{fleetSummary(relay, ready)}</span>
             <span aria-hidden className="text-faint">
@@ -46,7 +79,7 @@ export function Overview({
             <ScaleInline reading={relay.scale} weighing={relay.weighing} now={now} />
           </p>
         </div>
-        <SendTestPrint actions={actions} disabled={!relayAvailable} />
+        <SendTestPrint actions={actions} printers={printers} disabled={!relayAvailable} />
       </div>
 
       <HoldBanner heldJobs={heldJobs} printers={printers} alerts={relay.alerts} actions={actions} now={now} onInspectJob={onInspectJob} onInspectPrinter={onInspectPrinter} />
@@ -59,10 +92,10 @@ export function Overview({
           {printers.length === 0 ? (
             relayAvailable ? (
               <Empty title="No printers yet" action={<Button onClick={onAddPrinter}>Add printer</Button>}>
-                Connect a packing bench and its printers appear here within seconds.
+                Connect a computer or Zebra printer to {activeLocation.name} and it appears here within seconds.
               </Empty>
             ) : (
-              <Empty title={relay.connection === "connecting" ? "Connecting to your warehouse…" : "Can't reach the print service"}>
+              <Empty title={relay.connection === "connecting" ? "Connecting to your location…" : "Can't reach the print service"}>
                 {relay.connection === "connecting" ? (
                   "Printers appear here as soon as the connection is up."
                 ) : (
@@ -82,15 +115,157 @@ export function Overview({
         </Card>
       </section>
 
-      <JobTable jobs={jobs} selectedId={selectedJobId} onSelect={onInspectJob} now={now} canSend={relayAvailable} onSendTest={actions.sendOrderBundle} />
+      <JobTable jobs={jobs} selectedId={selectedJobId} onSelect={onInspectJob} now={now} canSend={relayAvailable && printers.length > 0} onSendTest={actions.sendSmartTestPrint} />
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Warehouse / Location switcher (backed by real D1 locations)
+// ---------------------------------------------------------------------------
+
+function LocationSwitcher({
+  activeLocation,
+  locations,
+  canCreate,
+  onSelect,
+  onCreate,
+}: {
+  activeLocation: ActiveLocation;
+  locations: OrgLocation[];
+  canCreate: boolean;
+  onSelect: (locationId: string) => void;
+  onCreate: (input: { name: string; location_hint: LocationHint }) => Promise<OrgLocation>;
+}) {
+  const toast = useToast();
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState("");
+  const [region, setRegion] = useState<LocationHint>(guessRegion);
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (e: React.FormEvent, close: () => void) => {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    try {
+      const created = await onCreate({ name: trimmed, location_hint: region });
+      setName("");
+      setCreating(false);
+      close();
+      toast.success(`Switched to ${created.name}`, "Ready to connect benches and printers.");
+    } catch (err) {
+      toast.error("Couldn't create location", explainError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Popover
+      label="Switch location"
+      align="start"
+      width={300}
+      trigger={(props) => (
+        <button
+          type="button"
+          {...props}
+          className="group -ml-2 inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-0.5 text-left hover:bg-tint"
+        >
+          <h1 className="truncate text-xl font-semibold tracking-[-0.01em] text-ink">{activeLocation.name}</h1>
+          <ChevronDown className="size-4 shrink-0 text-subtle group-hover:text-ink" aria-hidden />
+        </button>
+      )}
+    >
+      {(close) => (
+        <div className="p-1.5">
+          <div className="px-2.5 py-1.5 text-2xs font-medium text-subtle">Locations</div>
+          <ul className="space-y-0.5">
+            {locations.map((loc) => {
+              const active = loc.location_id === activeLocation.location_id;
+              return (
+                <li key={loc.location_id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelect(loc.location_id);
+                      close();
+                    }}
+                    className={cx(
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm",
+                      active ? "bg-tint font-medium text-ink" : "text-muted hover:bg-tint hover:text-ink",
+                    )}
+                  >
+                    <span className="truncate">{loc.name}</span>
+                    {active && <Check className="size-4 shrink-0 text-brand" aria-hidden />}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+
+          {canCreate && (
+            <div className="mt-1.5 border-t border-line pt-1.5">
+              {!creating ? (
+                <button
+                  type="button"
+                  onClick={() => setCreating(true)}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-brand hover:bg-brand-soft/70"
+                >
+                  <Plus className="size-4" aria-hidden />
+                  New location
+                </button>
+              ) : (
+                <form className="space-y-2.5 p-2" onSubmit={(e) => void submit(e, close)}>
+                  <div>
+                    <Label htmlFor="new-loc-name">Location name</Label>
+                    <input
+                      id="new-loc-name"
+                      autoFocus
+                      required
+                      placeholder="e.g. West Coast Hub"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      className={cx(inputClass, "mt-1")}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="new-loc-region">Region</Label>
+                    <select
+                      id="new-loc-region"
+                      value={region}
+                      onChange={(e) => setRegion(LocationHintSchema.catch("enam").parse(e.target.value))}
+                      className={cx(inputClass, "mt-1")}
+                    >
+                      {REGIONS.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex justify-end gap-1.5 pt-1">
+                    <Button size="sm" variant="ghost" onClick={() => setCreating(false)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" variant="primary" loading={saving} disabled={!name.trim()}>
+                      Create
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </Popover>
   );
 }
 
 function fleetSummary(relay: RelayView, ready: number): string {
   const total = relay.printers.length;
   if (total === 0) return relay.connection === "connecting" ? "Connecting…" : relay.connection === "offline" ? "Offline" : "No printers connected";
-  const summary = `${ready} of ${total} printers ready`;
+  const summary = `${ready} of ${total} ${total === 1 ? "printer" : "printers"} ready`;
   return relay.fleetSource === "simulator" ? `${summary} (simulator view, relay unreachable)` : summary;
 }
 
@@ -121,14 +296,20 @@ function ScaleInline({ reading, weighing, now }: { reading: ScaleReading | null;
 }
 
 // ---------------------------------------------------------------------------
-// Send test print: one primary action; the alternatives sit behind the chevron
+// Send test print: smart primary action; explicit options behind the chevron
 // ---------------------------------------------------------------------------
 
-function SendTestPrint({ actions, disabled }: { actions: OperatorActions; disabled: boolean }) {
-  const why = disabled ? "The print service isn't reachable right now" : undefined;
+function SendTestPrint({ actions, printers, disabled }: { actions: OperatorActions; printers: PrinterRecord[]; disabled: boolean }) {
+  const noPrinters = printers.length === 0;
+  const off = disabled || noPrinters;
+  const why = disabled ? "The print service isn't reachable right now" : noPrinters ? "Connect a printer first" : undefined;
+  const hasLabel = printers.some((p) => p.roles.includes("shipping_label_4x6"));
+  const hasSlip = printers.some((p) => p.roles.includes("packing_slip_letter"));
+  const primaryHint = hasLabel && hasSlip ? "Sends an Order Bundle: shipping label + packing slip" : hasSlip ? "Sends a test packing slip PDF to your printer" : "Sends a test print";
+
   return (
     <div className="flex shrink-0" title={why}>
-      <button type="button" disabled={disabled} onClick={actions.sendOrderBundle} className={buttonClass("primary", "md", "rounded-r-none")} title={why ?? "Sends an Order Bundle: shipping label + packing slip"}>
+      <button type="button" disabled={off} onClick={actions.sendSmartTestPrint} className={buttonClass("primary", "md", "rounded-r-none")} title={why ?? primaryHint}>
         Send test print
       </button>
       <Popover
@@ -136,13 +317,21 @@ function SendTestPrint({ actions, disabled }: { actions: OperatorActions; disabl
         role="menu"
         width={340}
         trigger={(props) => (
-          <button type="button" {...props} disabled={disabled} aria-label="Choose a test print" className={buttonClass("primary", "md", "rounded-l-none border-l border-white/25 px-2")}>
+          <button type="button" {...props} disabled={off} aria-label="Choose a test print" className={buttonClass("primary", "md", "rounded-l-none border-l border-white/25 px-2")}>
             <ChevronDown className="size-4" aria-hidden />
           </button>
         )}
       >
         {(close) => (
           <div className="p-1.5">
+            <MenuItem
+              title="Test Packing Slip (PDF)"
+              description="Prints a sample letter-size packing slip on a laser or office printer."
+              onSelect={() => {
+                close();
+                actions.sendTestPage();
+              }}
+            />
             <MenuItem
               title="Order Bundle (Shipping Label + Packing Slip)"
               description="Prints both documents for one order together, or neither."

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { PrinterRecord } from "@spoolgrid/protocol";
 import { ArrowRight, CircleCheck, Loader2, Monitor, RefreshCw, Terminal, Wifi } from "lucide-react";
-import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, LOCATION_NAME, RELAY_WS, STATION_ID } from "../config";
+import { CONTROL_HTTP, RELAY_WS, type ActiveLocation } from "../config";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
 import { explainError } from "../lib/api";
 import { control, controlEnrollCommand, isControlOffline, type PairingStatus } from "../lib/controlApi";
@@ -17,7 +17,7 @@ import {
 } from "../lib/setup";
 import { Dialog } from "./Dialog";
 import { useToast } from "./Toaster";
-import { Badge, Button, Code, CopyButton, Disclosure, Status, cx } from "./ui";
+import { Badge, Button, Code, CopyButton, Disclosure, Label, Status, cx, inputClass } from "./ui";
 
 const METHODS: Array<{ id: InstallMethod; label: string; blurb: string; icon: ReactNode }> = [
   {
@@ -47,8 +47,23 @@ function defaultMethod(): InstallMethod {
   return "cli";
 }
 
+/** Converts a human desk/bench label ("Snehal's Desk" / "Packing Bench 1") into a safe station_id. */
+function slugifyBench(label: string): string {
+  const m = label.trim().match(/^bench\s*#?\s*(\d+)$/i);
+  if (m) return `bench_${m[1]!.padStart(2, "0")}`;
+  const cleaned = label
+    .trim()
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return cleaned || "bench_01";
+}
+
 interface PairingSession {
   code: string;
+  stationId: string;
   expiresAtMs: number;
   source: "live" | "local";
   enrollCommand?: string;
@@ -63,16 +78,22 @@ interface LivePairing {
 
 const PAIRING_POLL_MS = 2_000;
 const INITIAL_LIVE: LivePairing = { status: "pending", agentId: null, lastPollMs: null, pollError: null };
-const localSession = (): PairingSession => ({ code: generatePairingCode(), expiresAtMs: Date.now() + PAIRING_CODE_TTL_MS, source: "local" });
+const localSession = (stationId: string): PairingSession => ({
+  code: generatePairingCode(),
+  stationId,
+  expiresAtMs: Date.now() + PAIRING_CODE_TTL_MS,
+  source: "local",
+});
 
 /**
  * Focused, single-purpose "Add a printer" flow:
- * picks the right OS automatically, mints a real single-use pairing code on open,
- * gives copy-pasteable Install + Pair commands, and watches for the bench to connect.
+ * lets the user name their bench/desk, picks the right OS automatically,
+ * mints a real single-use pairing code for their active location, and watches it connect.
  */
 export function PrinterSetupModal({
   open,
   onClose,
+  location,
   printers,
   now,
   controlPlane,
@@ -80,6 +101,7 @@ export function PrinterSetupModal({
 }: {
   open: boolean;
   onClose: () => void;
+  location: ActiveLocation;
   printers: PrinterRecord[];
   now: number;
   controlPlane?: Pick<ControlPlaneView, "status" | "recheck">;
@@ -87,9 +109,14 @@ export function PrinterSetupModal({
 }) {
   const toast = useToast();
   const [method, setMethod] = useState<InstallMethod>(defaultMethod);
+  const [benchName, setBenchName] = useState("Bench 1");
   const [pairing, setPairing] = useState<PairingSession | null>(null);
   const [minting, setMinting] = useState(false);
   const [live, setLive] = useState<LivePairing>(INITIAL_LIVE);
+
+  const stationId = slugifyBench(benchName);
+  const locId = location.location_id;
+  const locHint = location.location_hint;
 
   const recheckRef = useRef(controlPlane?.recheck);
   recheckRef.current = controlPlane?.recheck;
@@ -97,42 +124,67 @@ export function PrinterSetupModal({
   toastRef.current = toast;
   const mintSeq = useRef(0);
 
-  const mintCode = useCallback(async (silentFallback = false) => {
-    const seq = ++mintSeq.current;
-    setMinting(true);
-    try {
-      const res = await control.createPairingCode({ location_id: LOCATION_ID, station_id: STATION_ID, location_hint: LOCATION_HINT });
-      if (seq !== mintSeq.current) return;
-      setPairing({ code: res.code, expiresAtMs: res.expires_at_ms, source: "live", enrollCommand: res.enroll_command });
-      setLive(INITIAL_LIVE);
-    } catch (err) {
-      if (seq !== mintSeq.current) return;
-      setPairing(localSession());
-      setLive(INITIAL_LIVE);
-      if (isControlOffline(err)) {
-        void recheckRef.current?.();
-      } else if (!silentFallback) {
-        toastRef.current.error("Couldn't create a live pairing code", explainError(err));
+  const mintCode = useCallback(
+    async (targetStationId: string, silentFallback = false) => {
+      const seq = ++mintSeq.current;
+      setMinting(true);
+      try {
+        const res = await control.createPairingCode({
+          location_id: locId,
+          station_id: targetStationId,
+          location_hint: locHint,
+        });
+        if (seq !== mintSeq.current) return;
+        setPairing({
+          code: res.code,
+          stationId: targetStationId,
+          expiresAtMs: res.expires_at_ms,
+          source: "live",
+          enrollCommand: res.enroll_command,
+        });
+        setLive(INITIAL_LIVE);
+      } catch (err) {
+        if (seq !== mintSeq.current) return;
+        setPairing(localSession(targetStationId));
+        setLive(INITIAL_LIVE);
+        if (isControlOffline(err)) {
+          void recheckRef.current?.();
+        } else if (!silentFallback) {
+          toastRef.current.error("Couldn't create a live pairing code", explainError(err));
+        }
+      } finally {
+        if (seq === mintSeq.current) setMinting(false);
       }
-    } finally {
-      if (seq === mintSeq.current) setMinting(false);
-    }
-  }, []);
+    },
+    [locId, locHint],
+  );
 
-  // Auto-mint a real live pairing code exactly once each time the modal opens.
+  // Auto-mint once when opened (or when the user edits the bench name after a short pause).
+  const initialMintDone = useRef(false);
   useEffect(() => {
     if (!open) {
       mintSeq.current++;
+      initialMintDone.current = false;
       return;
     }
-    setPairing(null);
-    setLive(INITIAL_LIVE);
-    void mintCode(true);
-  }, [open, mintCode]);
+    if (!initialMintDone.current) {
+      initialMintDone.current = true;
+      setPairing(null);
+      setLive(INITIAL_LIVE);
+      void mintCode(stationId, true);
+      return;
+    }
+    // Debounce re-minting when the user edits the bench/desk name.
+    const timer = setTimeout(() => {
+      void mintCode(stationId, true);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [open, stationId, mintCode]);
 
   // Poll GET /v1/pairing-codes/:code every 2s until claimed or expired.
   const pairingCode = pairing?.code;
   const pairingSource = pairing?.source;
+  const pairingStation = pairing?.stationId ?? stationId;
   useEffect(() => {
     if (!open || !pairingCode || pairingSource !== "live" || live.status !== "pending") return;
     let cancelled = false;
@@ -142,7 +194,10 @@ export function PrinterSetupModal({
         if (cancelled) return;
         setLive({ status: res.status, agentId: res.claimed_agent_id ?? null, lastPollMs: Date.now(), pollError: null });
         if (res.status === "claimed") {
-          toastRef.current.success(`Bench connected (${res.claimed_agent_id ?? "agent"})`, `Printers at ${stationLabel(STATION_ID)} will appear on your Overview.`);
+          toastRef.current.success(
+            `Connected (${res.claimed_agent_id ?? "agent"})`,
+            `Printers at ${stationLabel(pairingStation)} will appear on your Overview.`,
+          );
         }
       } catch (err) {
         if (!cancelled) setLive((l) => ({ ...l, lastPollMs: Date.now(), pollError: explainError(err) }));
@@ -154,7 +209,7 @@ export function PrinterSetupModal({
       cancelled = true;
       clearInterval(id);
     };
-  }, [open, pairingCode, pairingSource, live.status]);
+  }, [open, pairingCode, pairingSource, pairingStation, live.status]);
 
   const code = pairing?.code ?? "···-···";
   const isLive = pairing?.source === "live";
@@ -164,7 +219,7 @@ export function PrinterSetupModal({
 
   const installOrigin = typeof window !== "undefined" ? window.location.origin : "https://spoolgrid-web.snehal-kumar.workers.dev";
   const installCmd = `curl -fsSL ${installOrigin}/install.sh | sh`;
-  const target = { code, locationId: LOCATION_ID, stationId: STATION_ID };
+  const target = { code, locationId: locId, stationId: pairingStation };
   const enrollCmd =
     isLive && pairing?.enrollCommand?.startsWith("spoolgrid-agent")
       ? pairing.enrollCommand
@@ -184,7 +239,7 @@ export function PrinterSetupModal({
       open={open}
       onClose={onClose}
       title="Add a printer"
-      subtitle={`Connect a packing bench or Zebra printer to ${LOCATION_NAME} (${stationLabel(STATION_ID)}).`}
+      subtitle={`Connect a computer or Zebra printer to ${location.name}.`}
       className="max-w-[660px]"
       footer={
         <>
@@ -203,6 +258,24 @@ export function PrinterSetupModal({
       }
     >
       <div className="space-y-5">
+        {/* Desk / bench name */}
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="min-w-[200px] flex-1">
+            <Label htmlFor="setup-bench-name">Desk or packing bench name</Label>
+            <input
+              id="setup-bench-name"
+              placeholder="e.g. Snehal's Desk or Packing Bench 1"
+              value={benchName}
+              maxLength={48}
+              onChange={(e) => setBenchName(e.target.value)}
+              className={cx(inputClass, "mt-1")}
+            />
+          </div>
+          <div className="pb-1.5 text-xs text-subtle">
+            Saves as <Code>{stationId}</Code>
+          </div>
+        </div>
+
         {/* Platform selector */}
         <div role="radiogroup" aria-label="How this bench connects" className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           {METHODS.map((m) => {
@@ -276,7 +349,7 @@ export function PrinterSetupModal({
                 {minting && !pairing ? "···-···" : code}
               </span>
               <div className="text-xs text-muted">
-                {minting && !pairing ? (
+                {minting ? (
                   <span className="inline-flex items-center gap-1.5">
                     <Loader2 className="size-3.5 animate-spin" aria-hidden /> Generating live code…
                   </span>
@@ -294,7 +367,7 @@ export function PrinterSetupModal({
             </div>
             <div className="flex items-center gap-1">
               {pairing && <CopyButton value={pairing.code} label="Copy code" />}
-              <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" aria-hidden />} disabled={minting} onClick={() => void mintCode(false)}>
+              <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" aria-hidden />} disabled={minting} onClick={() => void mintCode(stationId, false)}>
                 New code
               </Button>
             </div>
@@ -319,7 +392,7 @@ export function PrinterSetupModal({
                   <span className="absolute inline-flex size-full animate-ping rounded-full bg-brand opacity-50" />
                   <span className="relative inline-flex size-2 rounded-full bg-brand" />
                 </span>
-                <span className="text-ink">Waiting for your bench to connect…</span>
+                <span className="text-ink">Waiting for {benchName.trim() || "your bench"} to connect…</span>
                 <span className="num ml-auto font-mono text-2xs text-subtle">
                   {live.pollError ? <span className="text-warn-ink">retrying…</span> : "checking every 2s"}
                 </span>

@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import type { PrinterCapabilities, PrinterRecord, ScaleReading } from "@spoolgrid/protocol";
 import { Check, ChevronLeft, ChevronRight, Monitor, Palette, Plus, Scale, ShieldAlert, ShieldCheck, Terminal, Wifi, X } from "lucide-react";
-import { CONTROL_HTTP, LOCATION_ID, RELAY_WS, STATION_ID } from "../config";
+import { CONTROL_HTTP, RELAY_WS, STATION_ID, type ActiveLocation } from "../config";
 import { TIER_META, documentName, protocolLabel, tierForCapabilities, transportLabel } from "../lib/format";
 import {
   embedSnippet,
@@ -111,7 +111,7 @@ function detectedFromFleet(printers: PrinterRecord[], scale: ScaleReading | null
 const roleLabel = (role: string) => (role === "parcel_weight" ? "Parcel Weight" : documentName(role));
 
 /** B2B2B white-label <PrinterSetup /> preview and React embed snippet for SaaS integrators. */
-export function EmbedSetupSection({ printers, scale }: { printers: PrinterRecord[]; scale: ScaleReading | null }) {
+export function EmbedSetupSection({ activeLocation, printers, scale }: { activeLocation: ActiveLocation; printers: PrinterRecord[]; scale: ScaleReading | null }) {
   const toast = useToast();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [method, setMethod] = useState<InstallMethod>("windows_msi");
@@ -125,12 +125,12 @@ export function EmbedSetupSection({ printers, scale }: { printers: PrinterRecord
   const brandStyle = { "--brand": accent, "--on-brand": onAccent } as CSSProperties;
   const primaryStyle: CSSProperties = { background: accent, color: onAccent };
 
-  const target = { code: SAMPLE_CODE, locationId: LOCATION_ID, stationId: STATION_ID };
+  const target = { code: SAMPLE_CODE, locationId: activeLocation.location_id, stationId: STATION_ID };
   const wssUrl = weblinkUrl(RELAY_WS, target);
   const snippet = embedSnippet({
     brandName,
     accentColor: accent,
-    locationId: LOCATION_ID,
+    locationId: activeLocation.location_id,
     methods: METHODS.map((m) => m.id),
     poweredBy,
   });
@@ -202,7 +202,7 @@ export function EmbedSetupSection({ printers, scale }: { printers: PrinterRecord
                   <div className="text-xs text-muted">
                     Expires in <span className="num font-mono text-ink">10:00</span> · single use
                     <div className="mt-0.5">
-                      Binds to <Code>{LOCATION_ID}</Code> / <Code>{STATION_ID}</Code>
+                      Binds to <Code>{activeLocation.location_id}</Code> / <Code>{STATION_ID}</Code>
                     </div>
                   </div>
                 </div>

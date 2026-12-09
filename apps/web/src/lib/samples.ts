@@ -1,5 +1,5 @@
 import { computeGs1CheckDigit } from "@spoolgrid/protocol";
-import { LOCATION_HINT, LOCATION_ID, STATION_ID } from "../config";
+import { STATION_ID, getActiveLocation } from "../config";
 import type { PrintBundleInput, PrintJobInput } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -235,12 +235,13 @@ const DEMO_ORDER = {
   ],
 };
 
-export function demoBundleRequest(orderSuffix = ""): PrintBundleInput {
+export function demoBundleRequest(orderSuffix = "", stationId = STATION_ID): PrintBundleInput {
+  const loc = getActiveLocation();
   const orderId = `${DEMO_ORDER.orderId}${orderSuffix}`;
   return {
-    location_id: LOCATION_ID,
-    location_hint: LOCATION_HINT,
-    station_id: STATION_ID,
+    location_id: loc.location_id,
+    location_hint: loc.location_hint,
+    station_id: stationId,
     documents: [
       {
         role: "shipping_label_4x6",
@@ -270,13 +271,34 @@ export function demoBundleRequest(orderSuffix = ""): PrintBundleInput {
   };
 }
 
-export function rolloReturnRequest(): PrintJobInput {
+export function testPackingSlipRequest(orderSuffix = "", stationId = STATION_ID, printerId?: string): PrintJobInput {
+  const loc = getActiveLocation();
+  const orderId = `${DEMO_ORDER.orderId}${orderSuffix}`;
   return {
-    location_id: LOCATION_ID,
-    location_hint: LOCATION_HINT,
-    station_id: STATION_ID,
+    location_id: loc.location_id,
+    location_hint: loc.location_hint,
+    station_id: stationId,
+    role: "packing_slip_letter",
+    ...(printerId ? { printer_id: printerId } : {}),
+    source: {
+      type: "pdf_base64",
+      data: buildPackingSlipPdf({ ...DEMO_ORDER, orderId }),
+      page_size: "letter",
+    },
+    auto_transcode: true,
+    on_printer_fault: { strategy: "hold_and_notify_operator" },
+    metadata: { order_id: orderId, source: "spoolgrid-web-test" },
+  };
+}
+
+export function rolloReturnRequest(stationId = STATION_ID, printerId?: string): PrintJobInput {
+  const loc = getActiveLocation();
+  return {
+    location_id: loc.location_id,
+    location_hint: loc.location_hint,
+    station_id: stationId,
     role: "return_label_4x6",
-    printer_id: "prn_rollo_bench04",
+    ...(printerId ? { printer_id: printerId } : {}),
     source: { type: "raw_zpl", data: RETURN_LABEL_203, source_dpi: 203 },
     auto_transcode: true,
     on_printer_fault: { strategy: "hold_and_notify_operator" },
@@ -284,13 +306,21 @@ export function rolloReturnRequest(): PrintJobInput {
   };
 }
 
-export function liveZplJobRequest(zpl: string, sourceDpi: 203 | 300, source = "zpl-validator", extraMetadata: Record<string, string> = {}): PrintJobInput {
+export function liveZplJobRequest(
+  zpl: string,
+  sourceDpi: 203 | 300,
+  source = "zpl-validator",
+  extraMetadata: Record<string, string> = {},
+  stationId = STATION_ID,
+  printerId?: string,
+): PrintJobInput {
+  const loc = getActiveLocation();
   return {
-    location_id: LOCATION_ID,
-    location_hint: LOCATION_HINT,
-    station_id: STATION_ID,
+    location_id: loc.location_id,
+    location_hint: loc.location_hint,
+    station_id: stationId,
     role: "shipping_label_4x6",
-    printer_id: "prn_zebra_bench04",
+    ...(printerId ? { printer_id: printerId } : {}),
     source: { type: "raw_zpl", data: zpl, source_dpi: sourceDpi },
     auto_transcode: true,
     on_printer_fault: { strategy: "hold_and_notify_operator" },

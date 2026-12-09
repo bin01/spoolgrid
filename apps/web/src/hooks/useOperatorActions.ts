@@ -1,12 +1,12 @@
 import { useMemo, useRef } from "react";
 import type { JobRecord, PrinterRecord, PrinterTelemetry, SafeRpcAction, ScaleReading } from "@spoolgrid/protocol";
 import { useToast, type ToastAction, type ToastHandle } from "../components/Toaster";
-import { LOCATION_ID, STATION_ID } from "../config";
+import { STATION_ID, getActiveLocation } from "../config";
 import { explainError, newIdempotencyKey, relay, sim } from "../lib/api";
 import { countDocuments, documentName, isHeld, printerDisplayName, printerPlace, stationLabel, type RerouteCandidate } from "../lib/format";
 import { recallJob, rememberBundle, rememberJob } from "../lib/jobCache";
 import { createOptimisticJob, newOptimisticId } from "../lib/optimistic";
-import { demoBundleRequest, liveZplJobRequest, rolloReturnRequest } from "../lib/samples";
+import { demoBundleRequest, liveZplJobRequest, rolloReturnRequest, testPackingSlipRequest } from "../lib/samples";
 import type { PrintJobInput, SimFault } from "../lib/types";
 import type { RelayView } from "./useRelay";
 
@@ -40,6 +40,7 @@ interface PrintCopy {
 }
 
 const BUNDLE_COPY: PrintCopy = { sending: "Sending order bundle…", sent: "Order bundle sent", paused: "Order bundle is paused", failed: "Order bundle wasn't sent" };
+const SLIP_COPY: PrintCopy = { sending: "Sending test page…", sent: "Test page sent", paused: "Test page is paused", failed: "Test page wasn't sent" };
 const RETURN_COPY: PrintCopy = { sending: "Sending return label…", sent: "Return label sent", paused: "Return label is paused", failed: "Return label wasn't sent" };
 const LABEL_COPY: PrintCopy = { sending: "Sending label…", sent: "Label sent", paused: "Label is paused", failed: "Label wasn't sent", inspect: "Inspect job →" };
 const REPRINT_COPY: PrintCopy = { sending: "Sending reprint…", sent: "Reprint sent", paused: "Reprint is paused", failed: "Reprint wasn't sent" };
@@ -113,10 +114,19 @@ export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string
       }
     };
 
+    const activeStation = (preferredRole?: string): string => {
+      const fleet = live.current.printers;
+      if (preferredRole) {
+        const match = fleet.find((p) => p.roles.includes(preferredRole) && p.telemetry.status === "online") ?? fleet.find((p) => p.roles.includes(preferredRole));
+        if (match) return match.station_id;
+      }
+      return fleet[0]?.station_id ?? STATION_ID;
+    };
+
     const sendOrderBundle = async () => {
       const tx = newOptimisticId();
       const idempotencyKey = newIdempotencyKey("bundle");
-      const base = demoBundleRequest(`-${Math.floor(Math.random() * 900 + 100)}`);
+      const base = demoBundleRequest(`-${Math.floor(Math.random() * 900 + 100)}`, activeStation("shipping_label_4x6"));
       const request = { ...base, metadata: { ...base.metadata, client_ref: idempotencyKey } };
       const now = Date.now();
       const pending = request.documents.map((doc) =>
@@ -200,15 +210,45 @@ export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string
     };
 
     return {
+      /** Smart default test print: sends an Order Bundle if both roles exist, otherwise a test page or label for whatever printer is connected. */
+      sendSmartTestPrint: () => {
+        const fleet = live.current.printers;
+        const hasLabel = fleet.some((p) => p.roles.includes("shipping_label_4x6"));
+        const hasSlip = fleet.some((p) => p.roles.includes("packing_slip_letter"));
+        if (hasLabel && hasSlip) {
+          void sendOrderBundle();
+          return;
+        }
+        if (hasSlip) {
+          const printer = fleet.find((p) => p.roles.includes("packing_slip_letter"));
+          void submitJob(testPackingSlipRequest(`-${Math.floor(Math.random() * 900 + 100)}`, printer?.station_id ?? activeStation(), printer?.printer_id), SLIP_COPY);
+          return;
+        }
+        void sendOrderBundle();
+      },
+
       /** Order Bundle: shipping label + packing slip for one order, together or not at all. */
       sendOrderBundle: () => void sendOrderBundle(),
 
-      /** Return label: ZPL converted for a printer that can't read ZPL. */
-      sendReturnLabel: () => void submitJob(rolloReturnRequest(), RETURN_COPY),
+      /** Single letter packing slip / test page for laser & office printers (like a Brother CUPS printer). */
+      sendTestPage: () => {
+        const printer = live.current.printers.find((p) => p.roles.includes("packing_slip_letter"));
+        void submitJob(testPackingSlipRequest(`-${Math.floor(Math.random() * 900 + 100)}`, printer?.station_id ?? activeStation(), printer?.printer_id), SLIP_COPY);
+      },
 
-      /** Label Studio / ZPL validator: print this ZPL on the Bench 4 Zebra. */
-      printLabel: (zpl: string, sourceDpi: 203 | 300, source?: string, metadata?: Record<string, string>) =>
-        void submitJob(liveZplJobRequest(zpl, sourceDpi, source, metadata), LABEL_COPY),
+      /** Return label: ZPL converted for a printer that can't read ZPL. */
+      sendReturnLabel: () => {
+        const printer = live.current.printers.find((p) => p.roles.includes("return_label_4x6"));
+        void submitJob(rolloReturnRequest(printer?.station_id ?? activeStation(), printer?.printer_id), RETURN_COPY);
+      },
+
+      /** Label Studio / ZPL validator: print this ZPL on a connected label printer (or active bench). */
+      printLabel: (zpl: string, sourceDpi: 203 | 300, source?: string, metadata?: Record<string, string>) => {
+        const printer =
+          live.current.printers.find((p) => p.roles.includes("shipping_label_4x6") && p.telemetry.status === "online") ??
+          live.current.printers.find((p) => p.roles.includes("shipping_label_4x6"));
+        void submitJob(liveZplJobRequest(zpl, sourceDpi, source, metadata, printer?.station_id ?? activeStation(), printer?.printer_id), LABEL_COPY);
+      },
 
       /** The operator closed the lid / loaded paper: mark the printer ready and resume everything it was holding. */
       fixAndResume: (printer: PrinterRef) => void resume(printer),
@@ -248,7 +288,7 @@ export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string
             tx,
             idempotencyKey: newIdempotencyKey("reprint"),
             role: job.role,
-            locationId: job.location_id || LOCATION_ID,
+            locationId: job.location_id || getActiveLocation().location_id,
             stationId: job.station_id,
             printer,
             copies: job.copies,
@@ -313,7 +353,7 @@ export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string
           const settling: ScaleReading = {
             scale_id: last?.scale_id ?? "scale_pending",
             agent_id: last?.agent_id ?? "agent_pending",
-            location_id: last?.location_id ?? LOCATION_ID,
+            location_id: last?.location_id ?? getActiveLocation().location_id,
             station_id: last?.station_id ?? STATION_ID,
             model: last?.model ?? "Scale",
             weight_grams: last?.weight_grams ?? 0,

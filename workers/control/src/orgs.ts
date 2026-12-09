@@ -46,6 +46,103 @@ export const CreateSubOrgSchema = z
   })
   .strict();
 
+export const CreateLocationSchema = z
+  .object({
+    name: z.string().trim().min(1, "Enter a warehouse or location name.").max(120),
+    location_hint: LocationHintSchema.optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
+
+export const UpdateLocationSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    location_hint: LocationHintSchema.optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
+
+export async function listLocations(env: ControlEnv, orgId: string): Promise<LocationRow[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM locations WHERE org_id = ? ORDER BY created_at_ms, location_id",
+  )
+    .bind(orgId)
+    .all<LocationRow>();
+  return results;
+}
+
+export async function handleListLocations(env: ControlEnv, auth: AuthContext) {
+  return { locations: await listLocations(env, auth.orgId) };
+}
+
+export async function handleCreateLocation(
+  env: ControlEnv,
+  auth: AuthContext,
+  body: z.infer<typeof CreateLocationSchema>,
+) {
+  await requireOwnOrg(env, auth);
+  const now = Date.now();
+  const location: LocationRow = {
+    location_id: newId("loc"),
+    org_id: auth.orgId,
+    name: body.name,
+    location_hint: body.location_hint ?? "enam",
+    timezone: body.timezone ?? "UTC",
+    maintenance_start_hour: 2,
+    maintenance_end_hour: 4,
+    created_at_ms: now,
+  };
+  await env.DB.prepare(
+    `INSERT INTO locations
+       (location_id, org_id, name, location_hint, timezone, maintenance_start_hour, maintenance_end_hour, created_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      location.location_id,
+      location.org_id,
+      location.name,
+      location.location_hint,
+      location.timezone,
+      location.maintenance_start_hour,
+      location.maintenance_end_hour,
+      now,
+    )
+    .run();
+  return { location };
+}
+
+export async function handleUpdateLocation(
+  env: ControlEnv,
+  auth: AuthContext,
+  locationId: string,
+  body: z.infer<typeof UpdateLocationSchema>,
+) {
+  const existing = await env.DB.prepare("SELECT * FROM locations WHERE location_id = ? AND org_id = ?")
+    .bind(locationId, auth.orgId)
+    .first<LocationRow>();
+  if (!existing) throw notFound("Location", "location_not_found");
+  const updated: LocationRow = {
+    ...existing,
+    name: body.name ?? existing.name,
+    location_hint: body.location_hint ?? existing.location_hint,
+    timezone: body.timezone ?? existing.timezone,
+  };
+  await env.DB.prepare(
+    "UPDATE locations SET name = ?, location_hint = ?, timezone = ? WHERE location_id = ? AND org_id = ?",
+  )
+    .bind(updated.name, updated.location_hint, updated.timezone, locationId, auth.orgId)
+    .run();
+  return { location: updated };
+}
+
+export async function handleDeleteLocation(env: ControlEnv, auth: AuthContext, locationId: string) {
+  const result = await env.DB.prepare("DELETE FROM locations WHERE location_id = ? AND org_id = ?")
+    .bind(locationId, auth.orgId)
+    .run();
+  if (result.meta.changes === 0) throw notFound("Location", "location_not_found");
+  return { deleted: true, location_id: locationId };
+}
+
 export async function getOrg(env: ControlEnv, orgId: string): Promise<OrgRow | null> {
   return env.DB.prepare("SELECT * FROM orgs WHERE org_id = ?").bind(orgId).first<OrgRow>();
 }

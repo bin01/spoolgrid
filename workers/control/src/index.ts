@@ -21,7 +21,18 @@ import {
   handleListApiKeys,
   handleRevokeApiKey,
 } from "./keys";
-import { CreateSubOrgSchema, handleCreateSubOrg, handleGetOrg, handleListSubOrgs } from "./orgs";
+import {
+  CreateLocationSchema,
+  CreateSubOrgSchema,
+  UpdateLocationSchema,
+  handleCreateLocation,
+  handleCreateSubOrg,
+  handleDeleteLocation,
+  handleGetOrg,
+  handleListLocations,
+  handleListSubOrgs,
+  handleUpdateLocation,
+} from "./orgs";
 import {
   ClaimPairingCodeSchema,
   CreatePairingCodeSchema,
@@ -40,9 +51,18 @@ import {
   handleUpdateTemplate,
 } from "./templates";
 
+import {
+  LoginSchema,
+  SignupSchema,
+  handleLogin,
+  handleLogout,
+  handleMe,
+  handleSignup,
+} from "./users";
+
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type",
   "Access-Control-Expose-Headers": "X-Request-Id",
   "Access-Control-Max-Age": "86400",
@@ -81,7 +101,13 @@ async function route(request: Request, env: ControlEnv): Promise<Response> {
   }
   if (s0 !== "v1") throw new HttpError(SpoolGridErrorCode.INVALID_REQUEST, "Route not found.", undefined, 404);
 
-  // --- Public routes: authenticated by a pairing code or a Stripe signature.
+  // --- Public routes: user auth, pairing claim, Stripe webhook & checkout preview.
+  if (is("POST", "v1", "auth", "signup")) {
+    return json(await handleSignup(env, await readJson(request, SignupSchema)), 201);
+  }
+  if (is("POST", "v1", "auth", "login")) {
+    return json(await handleLogin(env, await readJson(request, LoginSchema)));
+  }
   if (is("POST", "v1", "pairing-codes", "claim")) {
     return json(await handleClaimPairingCode(env, await readJson(request, ClaimPairingCodeSchema)));
   }
@@ -94,6 +120,35 @@ async function route(request: Request, env: ControlEnv): Promise<Response> {
   }
 
   const auth = await requireAuth(request, env);
+
+  // --- Authenticated user session routes
+  if (is("GET", "v1", "auth", "me")) {
+    requireScope(auth, "admin", "print", "read");
+    return json(await handleMe(env, auth));
+  }
+  if (is("POST", "v1", "auth", "logout")) {
+    return json(await handleLogout(env, auth));
+  }
+
+  // --- Locations (warehouses)
+  if (s1 === "locations") {
+    if (is("GET", "v1", "locations")) {
+      requireScope(auth, "admin", "print", "read");
+      return json(await handleListLocations(env, auth));
+    }
+    if (is("POST", "v1", "locations")) {
+      requireScope(auth, "admin");
+      return json(await handleCreateLocation(env, auth, await readJson(request, CreateLocationSchema)), 201);
+    }
+    if (is("PATCH", "v1", "locations", "*")) {
+      requireScope(auth, "admin");
+      return json(await handleUpdateLocation(env, auth, s2!, await readJson(request, UpdateLocationSchema)));
+    }
+    if (is("DELETE", "v1", "locations", "*")) {
+      requireScope(auth, "admin");
+      return json(await handleDeleteLocation(env, auth, s2!));
+    }
+  }
 
   // --- Org and sub-orgs
   if (is("GET", "v1", "org")) {

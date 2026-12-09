@@ -39,11 +39,11 @@ const PRESET_LABEL: Record<PresetId, string> = {
 };
 
 const FIELD_LABEL: Record<(typeof CORE_VARIABLES)[number], string> = {
-  sscc18: "SSCC-18",
-  po_number: "PO #",
+  sscc18: "Carton Barcode (SSCC-18)",
+  po_number: "PO Number",
   ship_to: "Ship To",
-  sku: "SKU",
-  qty: "Qty",
+  sku: "Item / SKU",
+  qty: "Quantity",
 };
 
 const STANDARD_LABEL: Record<ComplianceStandard, string> = {
@@ -53,7 +53,7 @@ const STANDARD_LABEL: Record<ComplianceStandard, string> = {
   internal_sku: "Internal SKU",
 };
 
-type ViewMode = "preview" | "zpl" | "json";
+type CodeView = "zpl" | "json";
 
 interface ActiveTemplate {
   id: string;
@@ -83,7 +83,7 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
   const [prompt, setPrompt] = useState("");
   const [generating, setGenerating] = useState(false);
   const [notes, setNotes] = useState<string[]>([]);
-  const [mode, setMode] = useState<ViewMode>("preview");
+  const [codeTab, setCodeTab] = useState<CodeView>("zpl");
   const [engine, setEngine] = useState(activeLabelEngine);
 
   const loadDoc = useCallback((next: LabelDocument, resetVars = true) => {
@@ -236,7 +236,7 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
   const saveTemplate = async (asNew: boolean) => {
     if (docError) {
       toast.error("Fix the label JSON before saving", docError);
-      setMode("json");
+      setCodeTab("json");
       return;
     }
     const name = defaultName();
@@ -475,27 +475,12 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
 
       {/* ====================== Right: the label itself ====================== */}
       <Card className="min-w-0 overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-2.5">
-          <div className="flex items-center gap-3">
-            <Segmented
-              ariaLabel="View"
-              value={mode}
-              onChange={setMode}
-              options={[
-                { value: "preview", label: "Preview" },
-                { value: "zpl", label: "ZPL" },
-                { value: "json", label: "JSON" },
-              ]}
-            />
-            <Segmented
-              ariaLabel="Printhead resolution"
-              value={dpi}
-              onChange={changeDpi}
-              options={[
-                { value: 203, label: <span className="num">203 DPI</span> },
-                { value: 300, label: <span className="num">300 DPI</span> },
-              ]}
-            />
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <Gs1Badge checks={checks} valid={validation?.valid ?? false} compiled={!!compiled} />
+            <span className="num text-xs text-muted">
+              {widthIn} × {heightIn} in
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <Button disabled={!!docError} onClick={() => void saveTemplate(false)} title={canUpdate ? `Saves version ${activeTemplate.version + 1} of “${activeTemplate.name}”` : "Saves this label as a reusable template"}>
@@ -505,49 +490,15 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
               variant="primary"
               icon={<Printer className="size-4" aria-hidden />}
               disabled={!printable || !relayAvailable}
-              title={!relayAvailable ? "The print service isn't reachable right now" : !printable ? "Fix the problems listed below first" : "Prints this label on the Zebra at Bench 4"}
+              title={!relayAvailable ? "The print service isn't reachable right now" : !printable ? "Fix the problems listed below first" : "Prints this label to your connected label printer"}
               onClick={print}
             >
-              Print to Bench 4
+              Print label
             </Button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line px-4 py-2">
-          <Gs1Badge checks={checks} valid={validation?.valid ?? false} compiled={!!compiled} />
-          <span className="num text-xs text-subtle" title={engine === "wasm" ? "Laid out by the Rust label compiler running in your browser (WebAssembly)" : "Laid out by the TypeScript label compiler"}>
-            {widthIn} × {heightIn} in{shown ? ` · ${shown.widthDots} × ${shown.heightDots} dots` : ""} · {engine === "wasm" ? "Rust WASM" : "TypeScript engine"}
-          </span>
-        </div>
-
-        {mode === "preview" && <LabelStage svg={shown?.svg ?? null} widthIn={widthIn} heightIn={heightIn} stale={!compiled && !!shown} />}
-
-        {mode === "zpl" && (
-          <div className="p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="num text-xs text-muted">{shown ? `${shown.zpl.trim().split("\n").length} lines of native ZPL II` : "Nothing to show yet"}</span>
-              {shown && <CopyButton value={shown.zpl} label="Copy ZPL" />}
-            </div>
-            <CodeBlock className="max-h-[560px]">{shown?.zpl ?? ""}</CodeBlock>
-          </div>
-        )}
-
-        {mode === "json" && (
-          <div className="p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className={cx("text-xs", docError ? "text-bad-ink" : "text-muted")}>{docError ?? "Edit the label layout directly. The preview follows as you type."}</span>
-              <CopyButton value={docText} label="Copy JSON" />
-            </div>
-            <textarea
-              aria-label="Label layout JSON"
-              value={docText}
-              onChange={(e) => editJson(e.target.value)}
-              spellCheck={false}
-              wrap="off"
-              className={cx("block h-[560px] w-full resize-y rounded-md border bg-tint px-3 py-2.5 font-mono text-xs leading-5 text-ink outline-none focus:ring-2", docError ? "border-bad focus:ring-bad/15" : "border-line focus:border-brand focus:ring-brand/15")}
-            />
-          </div>
-        )}
+        <LabelStage svg={shown?.svg ?? null} widthIn={widthIn} heightIn={heightIn} stale={!compiled && !!shown} />
 
         {(compileError || errors.length > 0 || warnings.length > 0) && (
           <ul className="space-y-1 border-t border-line px-4 py-3 text-sm" aria-label="Problems with this label">
@@ -564,6 +515,66 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
             ))}
           </ul>
         )}
+
+        <div className="border-t border-line px-4 py-2.5">
+          <Disclosure summary="Developer details" meta="ZPL · JSON · DPI">
+            <div className="space-y-3 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Segmented
+                    ariaLabel="Code format"
+                    size="sm"
+                    value={codeTab}
+                    onChange={setCodeTab}
+                    options={[
+                      { value: "zpl", label: "ZPL" },
+                      { value: "json", label: "JSON" },
+                    ]}
+                  />
+                  <Segmented
+                    ariaLabel="Printhead resolution"
+                    size="sm"
+                    value={dpi}
+                    onChange={changeDpi}
+                    options={[
+                      { value: 203, label: <span className="num">203 DPI</span> },
+                      { value: 300, label: <span className="num">300 DPI</span> },
+                    ]}
+                  />
+                </div>
+                <span className="num text-xs text-subtle">
+                  {shown ? `${shown.widthDots} × ${shown.heightDots} dots · ` : ""}
+                  {engine === "wasm" ? "Rust WASM" : "TypeScript engine"}
+                </span>
+              </div>
+
+              {codeTab === "zpl" ? (
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="num text-xs text-muted">{shown ? `${shown.zpl.trim().split("\n").length} lines of native ZPL II` : "Nothing to show yet"}</span>
+                    {shown && <CopyButton value={shown.zpl} label="Copy ZPL" />}
+                  </div>
+                  <CodeBlock className="max-h-[360px]">{shown?.zpl ?? ""}</CodeBlock>
+                </div>
+              ) : (
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className={cx("text-xs", docError ? "text-bad-ink" : "text-muted")}>{docError ?? "Edit the label layout directly. The preview updates as you type."}</span>
+                    <CopyButton value={docText} label="Copy JSON" />
+                  </div>
+                  <textarea
+                    aria-label="Label layout JSON"
+                    value={docText}
+                    onChange={(e) => editJson(e.target.value)}
+                    spellCheck={false}
+                    wrap="off"
+                    className={cx("block h-[360px] w-full resize-y rounded-md border bg-tint px-3 py-2.5 font-mono text-xs leading-5 text-ink outline-none focus:ring-2", docError ? "border-bad focus:ring-bad/15" : "border-line focus:border-brand focus:ring-brand/15")}
+                  />
+                </div>
+              )}
+            </div>
+          </Disclosure>
+        </div>
       </Card>
     </div>
   );
@@ -601,18 +612,28 @@ function Gs1Badge({ checks, valid, compiled }: { checks: Gs1Check[]; valid: bool
     return (
       <Badge tone="bad">
         <CircleX className="size-3" aria-hidden />
-        ZPL has errors
+        Label has errors
       </Badge>
     );
   }
-  if (checks.length === 0) return <Badge>No GS1 barcode on this label</Badge>;
+  if (checks.length === 0) {
+    return (
+      <Badge tone="ok">
+        <CircleCheck className="size-3" aria-hidden />
+        Ready to print
+      </Badge>
+    );
+  }
   const withDigit = checks.find((c) => c.expected !== undefined) ?? checks[0]!;
   return (
-    <Badge tone="ok" title={checks.map((c) => `${c.kind === "Other" ? `AI (${c.ai})` : c.kind}: ${c.value ?? c.data}`).join("\n")}>
+    <Badge
+      tone="ok"
+      title={checks
+        .map((c) => `${c.kind === "Other" ? `AI (${c.ai})` : c.kind}: ${c.value ?? c.data}${c.expected !== undefined ? ` (check digit ${c.actual} ✓)` : ""}`)
+        .join("\n")}
+    >
       <CircleCheck className="size-3" aria-hidden />
-      <span className="num">
-        GS1-128 Valid{withDigit.expected !== undefined ? ` · ${withDigit.kind} check digit ${withDigit.actual} ✓` : ""}
-      </span>
+      <span>Ready to print · Barcode verified{withDigit.expected !== undefined ? "" : ""}</span>
     </Badge>
   );
 }

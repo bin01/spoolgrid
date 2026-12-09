@@ -6,7 +6,7 @@ import {
   type SafeRpcAction,
   type ZplValidationResult,
 } from "@spoolgrid/protocol";
-import { API_KEY, LOCATION_HINT, LOCATION_ID, RELAY_HTTP, SIM_HTTP, STATUS_URL } from "../config";
+import { RELAY_HTTP, SIM_HTTP, getActiveLocation, getAuthToken, statusUrl, type ActiveLocation } from "../config";
 import type { PrintBundleInput, PrintJobInput, SimFault, SimStatus, Snapshot } from "./types";
 
 export class ApiError extends Error {
@@ -74,7 +74,10 @@ export async function rawRequest(
   return { ok: res.ok, status: res.status, ms, body: parsed, headers: outHeaders };
 }
 
-const authHeaders = (extra?: Record<string, string>) => ({ Authorization: `Bearer ${API_KEY}`, ...extra });
+const authHeaders = (extra?: Record<string, string>) => {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
+};
 
 async function relayCall(
   path: string,
@@ -111,7 +114,7 @@ export function normalizeSnapshot(raw: unknown): Snapshot | null {
   const src = isRecord(raw.snapshot) ? raw.snapshot : raw;
   if (!Array.isArray(src.printers) && !Array.isArray(src.recent_jobs) && !Array.isArray(src.jobs)) return null;
   return {
-    location_id: typeof src.location_id === "string" ? src.location_id : LOCATION_ID,
+    location_id: typeof src.location_id === "string" ? src.location_id : getActiveLocation().location_id,
     printers: parseEach(src.printers, (p) => PrinterRecordSchema.safeParse(p)),
     scales: parseEach(src.scales, (s) => ScaleReadingSchema.safeParse(s)),
     recent_jobs: parseEach(src.recent_jobs ?? src.jobs, (j) => JobRecordSchema.safeParse(j)),
@@ -134,11 +137,12 @@ export function extractJobs(body: unknown): JobRecord[] {
 // Relay client
 // ---------------------------------------------------------------------------
 
-const locPath = (suffix: string) => `/v1/locations/${encodeURIComponent(LOCATION_ID)}${suffix}?location_hint=${LOCATION_HINT}`;
+const locPath = (suffix: string, loc: ActiveLocation = getActiveLocation()) =>
+  `/v1/locations/${encodeURIComponent(loc.location_id)}${suffix}?location_hint=${loc.location_hint}`;
 
 export const relay = {
-  async status(): Promise<Snapshot> {
-    const res = await rawRequest(STATUS_URL, { headers: authHeaders(), timeoutMs: 4_000 });
+  async status(loc: ActiveLocation = getActiveLocation()): Promise<Snapshot> {
+    const res = await rawRequest(statusUrl(loc), { headers: authHeaders(), timeoutMs: 4_000 });
     if (!res.ok) throw errorFrom(res, "Status request failed");
     const snap = normalizeSnapshot(res.body);
     if (!snap) throw new ApiError("Unrecognised status payload", res.status, undefined, res.body);

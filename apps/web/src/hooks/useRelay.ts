@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { InspectorEventSchema, type JobRecord, type PrinterRecord, type ScaleReading } from "@spoolgrid/protocol";
-import { INSPECTOR_WS_URL } from "../config";
+import { inspectorWsUrl, type ActiveLocation } from "../config";
 import { normalizeSnapshot, relay, sim } from "../lib/api";
 import { printersFromSim, sortJobs } from "../lib/format";
 import {
@@ -52,6 +52,7 @@ type Action =
   | { type: "scale"; reading: ScaleReading }
   | { type: "alert"; alert: OperatorAlert }
   | { type: "sim"; status: SimStatus | null }
+  | { type: "reset" }
   | { type: "opt.apply"; change: OptimisticChange }
   | { type: "opt.commit"; tx: string; jobs: JobRecord[] }
   | { type: "opt.rollback"; tx: string }
@@ -157,6 +158,12 @@ function reduce(state: State, action: Action, now: number): State {
         scale: newerReading(state.scale, status?.scale.last_reading ?? null),
       };
     }
+    case "reset":
+      return {
+        ...initialState,
+        sim: state.sim,
+        simReachable: state.simReachable,
+      };
     case "opt.apply":
       return { ...state, optimistic: applyOptimistic(state.optimistic, baseOf(state), action.change, now) };
     case "opt.commit": {
@@ -217,12 +224,22 @@ export interface RelayView {
  *  - Live probe of the local simulator control server (`/sim/status`)
  *  - An optimistic overlay, so every click paints before the network answers
  */
-export function useRelay(): RelayView {
+export function useRelay(location: ActiveLocation | null, authToken: string | null): RelayView {
   const [state, dispatch] = useReducer(reducer, initialState);
   const wsOpenRef = useRef(false);
+  const locId = location?.location_id ?? null;
+  const locHint = location?.location_hint ?? null;
+  const locName = location?.name ?? "";
+
+  // Reset warehouse-scoped fleet/jobs whenever the active warehouse or session changes.
+  useEffect(() => {
+    dispatch({ type: "reset" });
+  }, [locId, locHint, authToken]);
 
   // --- Inspector WebSocket ------------------------------------------------
   useEffect(() => {
+    if (!locId || !locHint || !authToken) return;
+    const wsUrl = inspectorWsUrl({ location_id: locId, location_hint: locHint, name: locName }, authToken);
     let disposed = false;
     let socket: WebSocket | null = null;
     let attempt = 0;
@@ -232,7 +249,7 @@ export function useRelay(): RelayView {
     const connect = () => {
       if (disposed) return;
       try {
-        socket = new WebSocket(INSPECTOR_WS_URL);
+        socket = new WebSocket(wsUrl);
       } catch {
         scheduleReconnect();
         return;
@@ -313,17 +330,18 @@ export function useRelay(): RelayView {
       }
       wsOpenRef.current = false;
     };
-  }, []);
+  }, [locId, locHint, locName, authToken]);
 
   // --- REST fallback polling ---------------------------------------------
   const refresh = useCallback(async () => {
+    if (!locId || !locHint || !authToken) return;
     try {
-      const snapshot = await relay.status();
+      const snapshot = await relay.status({ location_id: locId, location_hint: locHint, name: locName });
       dispatch({ type: "snapshot", snapshot, viaWs: false });
     } catch {
       dispatch({ type: "rest", ok: false });
     }
-  }, []);
+  }, [locId, locHint, locName, authToken]);
 
   const restOkRef = useRef<boolean | null>(null);
   restOkRef.current = state.restOk;

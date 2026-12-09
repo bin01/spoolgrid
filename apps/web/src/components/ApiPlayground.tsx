@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Play, Terminal } from "lucide-react";
-import { RELAY_HTTP } from "../config";
+import { RELAY_HTTP, type ActiveLocation } from "../config";
 import type { RelayView } from "../hooks/useRelay";
 import { explainError, extractJobs, rawRequest, type RawResponse } from "../lib/api";
-import { ENDPOINTS, type Lang } from "../lib/snippets";
+import { buildEndpoints, type Lang } from "../lib/snippets";
 import { SectionTitle } from "./TenantAdmin";
 import { useToast } from "./Toaster";
 import { Badge, Button, Card, Code, CopyButton, Empty, Label, Segmented, cx } from "./ui";
@@ -16,19 +16,22 @@ function highlight(line: string, lang: Lang): string {
 }
 
 export function ApiPlayground({
+  activeLocation,
   upsertJobs,
   relayAvailable,
   onInspectJob,
 }: {
+  activeLocation: ActiveLocation;
   upsertJobs: RelayView["upsertJobs"];
   relayAvailable: boolean;
   onInspectJob?: (jobId: string) => void;
 }) {
   const toast = useToast();
-  const [activeId, setActiveId] = useState(ENDPOINTS[0]!.id);
+  const endpoints = useMemo(() => buildEndpoints(activeLocation), [activeLocation]);
+  const [activeId, setActiveId] = useState(endpoints[0]!.id);
   const [lang, setLang] = useState<Lang>("curl");
   const [responses, setResponses] = useState<Record<string, { res?: RawResponse; error?: string; at: number }>>({});
-  const endpoint = ENDPOINTS.find((e) => e.id === activeId) ?? ENDPOINTS[0]!;
+  const endpoint = endpoints.find((e) => e.id === activeId) ?? endpoints[0]!;
   const snippet = endpoint.snippets[lang];
   const response = responses[endpoint.id];
 
@@ -59,7 +62,7 @@ export function ApiPlayground({
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
         <nav className="space-y-2" aria-label="API endpoints">
-          {ENDPOINTS.map((e) => {
+          {endpoints.map((e) => {
             const active = activeId === e.id;
             return (
               <button

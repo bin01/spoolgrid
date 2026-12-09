@@ -18,11 +18,20 @@ export const DEV_LOCATION_ID = "loc_dev";
 export const ScopeSchema = z.enum(["admin", "print", "read", "agent"]);
 export type Scope = z.infer<typeof ScopeSchema>;
 
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  name: string;
+  role: string;
+}
+
 export interface AuthContext {
   orgId: string;
   keyId: string;
   scopes: Scope[];
   mode: "dev" | "live";
+  user?: AuthUser;
+  sessionTokenHash?: string;
 }
 
 const encoder = new TextEncoder();
@@ -105,17 +114,50 @@ export async function authenticateRequest(
   // D1 is the source of truth here (strongly consistent, so a revoked key
   // stops working on the control plane with the very next request). Keys are
   // only ever looked up by digest; the raw secret is never stored.
+  const hash = await sha256Hex(key);
   const row = await env.DB.prepare(
     "SELECT key_id, org_id, scopes_json FROM api_keys WHERE key_hash = ? AND active = 1",
   )
-    .bind(await sha256Hex(key))
+    .bind(hash)
     .first<{ key_id: string; org_id: string; scopes_json: string }>();
-  if (!row) return null;
+  if (row) {
+    return {
+      orgId: row.org_id,
+      keyId: row.key_id,
+      scopes: parseScopes(row.scopes_json),
+      mode: "live",
+    };
+  }
+
+  // Browser user sessions (sg_sess_…) resolve through D1 sessions + users.
+  const session = await env.DB.prepare(
+    `SELECT s.session_id, s.org_id, u.user_id, u.email, u.name, u.role
+     FROM sessions s
+     JOIN users u ON u.user_id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at_ms > ?`,
+  )
+    .bind(hash, Date.now())
+    .first<{
+      session_id: string;
+      org_id: string;
+      user_id: string;
+      email: string;
+      name: string;
+      role: string;
+    }>();
+  if (!session) return null;
   return {
-    orgId: row.org_id,
-    keyId: row.key_id,
-    scopes: parseScopes(row.scopes_json),
+    orgId: session.org_id,
+    keyId: session.session_id,
+    scopes: ["admin", "print", "read"],
     mode: "live",
+    user: {
+      user_id: session.user_id,
+      email: session.email,
+      name: session.name,
+      role: session.role,
+    },
+    sessionTokenHash: hash,
   };
 }
 

@@ -7,7 +7,7 @@
  * template store for the offline preview.
  */
 import type { LocationHint } from "@spoolgrid/protocol";
-import { API_KEY, CONTROL_HTTP } from "../config";
+import { CONTROL_HTTP, getAuthToken } from "../config";
 import { ApiError, rawRequest, type RawResponse } from "./api";
 import type { ComplianceStandard, Dpi, LabelDocument } from "./labelDsl";
 
@@ -236,8 +236,32 @@ function errorFrom(res: RawResponse, label: string): ApiError {
   return new ApiError(message, res.status, typeof err?.code === "string" ? err.code : undefined, res.body);
 }
 
-async function call(path: string, init: { method?: string; body?: unknown; auth?: boolean; timeoutMs?: number }, label: string): Promise<unknown> {
-  const headers: Record<string, string> = init.auth === false ? {} : { Authorization: `Bearer ${API_KEY}` };
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  name: string;
+  role: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  expires_at_ms: number;
+  user: AuthUser;
+  org: Org;
+  locations: OrgLocation[];
+}
+
+export interface MeResponse {
+  user: AuthUser | null;
+  org: Org;
+  locations: OrgLocation[];
+  mode: "dev" | "live";
+  auth_type: "session" | "api_key";
+}
+
+async function call(path: string, init: { method?: string; body?: unknown; auth?: boolean; token?: string; timeoutMs?: number }, label: string): Promise<unknown> {
+  const token = init.token ?? getAuthToken();
+  const headers: Record<string, string> = init.auth === false || !token ? {} : { Authorization: `Bearer ${token}` };
   const res = await rawRequest(`${CONTROL_HTTP}${path}`, { method: init.method, body: init.body, headers, timeoutMs: init.timeoutMs ?? 8_000 });
   if (!res.ok) throw errorFrom(res, label);
   return res.body;
@@ -253,6 +277,75 @@ export const control = {
   async health(): Promise<{ ok: boolean; environment?: string }> {
     const body = await call("/health", { auth: false, timeoutMs: 2_500 }, "Control plane health");
     return { ok: get(body, "ok") === true, environment: typeof get(body, "environment") === "string" ? (get(body, "environment") as string) : undefined };
+  },
+
+  async signup(input: {
+    email: string;
+    password: string;
+    name: string;
+    company_name?: string;
+    warehouse_name?: string;
+    location_hint?: LocationHint;
+  }): Promise<AuthResponse> {
+    const body = await call("/v1/auth/signup", { method: "POST", body: input, auth: false }, "Sign up failed");
+    const b = isRecord(body) ? body : {};
+    const u = isRecord(b.user) ? b.user : {};
+    return {
+      token: str(b.token),
+      expires_at_ms: num(b.expires_at_ms),
+      user: { user_id: str(u.user_id), email: str(u.email), name: str(u.name), role: str(u.role, "owner") },
+      org: normalizeOrg(b.org),
+      locations: Array.isArray(b.locations) ? b.locations.map(normalizeLocation) : [],
+    };
+  },
+
+  async login(input: { email: string; password: string }): Promise<AuthResponse> {
+    const body = await call("/v1/auth/login", { method: "POST", body: input, auth: false }, "Sign in failed");
+    const b = isRecord(body) ? body : {};
+    const u = isRecord(b.user) ? b.user : {};
+    return {
+      token: str(b.token),
+      expires_at_ms: num(b.expires_at_ms),
+      user: { user_id: str(u.user_id), email: str(u.email), name: str(u.name), role: str(u.role, "owner") },
+      org: normalizeOrg(b.org),
+      locations: Array.isArray(b.locations) ? b.locations.map(normalizeLocation) : [],
+    };
+  },
+
+  async me(token?: string): Promise<MeResponse> {
+    const body = await call("/v1/auth/me", { token, timeoutMs: 5_000 }, "Session check failed");
+    const b = isRecord(body) ? body : {};
+    const u = isRecord(b.user) ? b.user : null;
+    return {
+      user: u ? { user_id: str(u.user_id), email: str(u.email), name: str(u.name), role: str(u.role, "owner") } : null,
+      org: normalizeOrg(b.org),
+      locations: Array.isArray(b.locations) ? b.locations.map(normalizeLocation) : [],
+      mode: b.mode === "dev" ? "dev" : "live",
+      auth_type: b.auth_type === "session" ? "session" : "api_key",
+    };
+  },
+
+  async logout(): Promise<void> {
+    await call("/v1/auth/logout", { method: "POST", body: {} }, "Sign out failed");
+  },
+
+  async listLocations(): Promise<OrgLocation[]> {
+    const list = get(await call("/v1/locations", {}, "Failed to list warehouses"), "locations");
+    return Array.isArray(list) ? list.map(normalizeLocation) : [];
+  },
+
+  async createLocation(input: { name: string; location_hint?: LocationHint; timezone?: string }): Promise<OrgLocation> {
+    const body = await call("/v1/locations", { method: "POST", body: input }, "Failed to create warehouse");
+    return normalizeLocation(get(body, "location"));
+  },
+
+  async updateLocation(locationId: string, input: { name?: string; location_hint?: LocationHint; timezone?: string }): Promise<OrgLocation> {
+    const body = await call(`/v1/locations/${encodeURIComponent(locationId)}`, { method: "PATCH", body: input }, "Failed to update warehouse");
+    return normalizeLocation(get(body, "location"));
+  },
+
+  async deleteLocation(locationId: string): Promise<void> {
+    await call(`/v1/locations/${encodeURIComponent(locationId)}`, { method: "DELETE" }, "Failed to delete warehouse");
   },
 
   async getOrg(): Promise<OrgOverview> {

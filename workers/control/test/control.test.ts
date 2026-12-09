@@ -730,3 +730,115 @@ describe("AI compliance label studio", () => {
     }
   });
 });
+
+describe("user accounts, sessions & warehouses CRUD", () => {
+  it("signs up, syncs session to shared KV, logs in, reads /me, and revokes on logout", async () => {
+    const signup = await ok(
+      send(
+        "POST",
+        "/v1/auth/signup",
+        {
+          email: "Alice@Example.com",
+          password: "correct-horse-battery",
+          name: "Alice Rivera",
+          company_name: "Rivera Fulfillment",
+          warehouse_name: "Oakland Hub",
+          location_hint: "wnam",
+        },
+        null,
+      ),
+      201,
+    );
+
+    expect(signup.token).toMatch(/^sg_sess_[0-9a-f]{48}$/);
+    expect(signup.user).toMatchObject({ email: "alice@example.com", name: "Alice Rivera", role: "owner" });
+    expect(signup.org).toMatchObject({ name: "Rivera Fulfillment", plan_tier: "free" });
+    expect(signup.locations).toHaveLength(1);
+    expect(signup.locations[0]).toMatchObject({ name: "Oakland Hub", location_hint: "wnam" });
+
+    // Session token is immediately synced to shared KV for workers/relay.
+    expect(await relayRecord(signup.token)).toMatchObject({ orgId: signup.org.org_id, active: true });
+
+    // Duplicate email (case-insensitive) is rejected with 409.
+    const dup = await fails(
+      send("POST", "/v1/auth/signup", { email: "alice@example.com", password: "another-password", name: "Dup" }, null),
+      409,
+    );
+    expect(dup.details).toMatchObject({ reason: "email_already_registered" });
+
+    // /v1/auth/me works with the session token.
+    const me = await ok(api("/v1/auth/me", { key: signup.token }));
+    expect(me).toMatchObject({
+      auth_type: "session",
+      user: { email: "alice@example.com", name: "Alice Rivera" },
+      org: { org_id: signup.org.org_id },
+    });
+    expect(me.locations).toHaveLength(1);
+
+    // Wrong password and unknown email both return 401.
+    await fails(send("POST", "/v1/auth/login", { email: "alice@example.com", password: "wrong-password" }, null), 401);
+    await fails(send("POST", "/v1/auth/login", { email: "nobody@example.com", password: "wrong-password" }, null), 401);
+
+    // Valid login mints a second working session.
+    const login = await ok(
+      send("POST", "/v1/auth/login", { email: "ALICE@example.com", password: "correct-horse-battery" }, null),
+      200,
+    );
+    expect(login.token).not.toBe(signup.token);
+    expect(await relayRecord(login.token)).toMatchObject({ orgId: signup.org.org_id, active: true });
+
+    // Logout immediately invalidates that session in D1 AND removes it from shared KV.
+    await ok(send("POST", "/v1/auth/logout", {}, login.token), 200);
+    await fails(api("/v1/auth/me", { key: login.token }), 401);
+    expect(await relayRecord(login.token)).toBeNull();
+
+    // First session remains valid.
+    await ok(api("/v1/auth/me", { key: signup.token }));
+  });
+
+  it("supports full warehouse locations CRUD with strict tenant isolation", async () => {
+    const a = await ok(
+      send("POST", "/v1/auth/signup", { email: "org-a@test.dev", password: "password-1234", name: "Org A" }, null),
+      201,
+    );
+    const b = await ok(
+      send("POST", "/v1/auth/signup", { email: "org-b@test.dev", password: "password-1234", name: "Org B" }, null),
+      201,
+    );
+
+    expect(a.locations).toEqual([]);
+
+    const created = await ok(
+      send("POST", "/v1/locations", { name: "Home Office", location_hint: "wnam", timezone: "America/Los_Angeles" }, a.token),
+      201,
+    );
+    expect(created.location).toMatchObject({
+      org_id: a.org.org_id,
+      name: "Home Office",
+      location_hint: "wnam",
+      timezone: "America/Los_Angeles",
+    });
+
+    const locId = created.location.location_id as string;
+    const listed = await ok(api("/v1/locations", { key: a.token }));
+    expect(listed.locations.map((l: { location_id: string }) => l.location_id)).toEqual([locId]);
+
+    // Org B cannot rename or delete Org A's warehouse.
+    await fails(send("PATCH", `/v1/locations/${locId}`, { name: "Hijacked" }, b.token), 404);
+    await fails(api(`/v1/locations/${locId}`, { method: "DELETE", key: b.token }), 404);
+
+    // Org A can rename and pair against its own warehouse, then delete it.
+    const renamed = await ok(send("PATCH", `/v1/locations/${locId}`, { name: "SF Fulfillment Desk" }, a.token));
+    expect(renamed.location.name).toBe("SF Fulfillment Desk");
+
+    const pair = await ok(
+      send("POST", "/v1/pairing-codes", { location_id: locId, station_id: "snehals_desk", location_hint: "wnam" }, a.token),
+      201,
+    );
+    expect(pair).toMatchObject({ location_id: locId, station_id: "snehals_desk", location_hint: "wnam" });
+
+    await ok(api(`/v1/locations/${locId}`, { method: "DELETE", key: a.token }));
+    const afterDelete = await ok(api("/v1/locations", { key: a.token }));
+    expect(afterDelete.locations).toEqual([]);
+  });
+});
