@@ -1,0 +1,45 @@
+[package]
+name = "spoolgrid-agent"
+description = "SpoolGrid local packing-station agent: relay WebSocket client, Zebra TCP 9100, CUPS, USB HID scales"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "spoolgrid_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spoolgrid-agent"
+path = "src/main.rs"
+
+[features]
+default = []
+# Real USB HID scale access. Off by default so plain `cargo build` needs no
+# native hidapi/libusb toolchain; the HID 0x8D decoder is always compiled.
+usb-hid = ["dep:hidapi"]
+
+[dependencies]
+label-dsl = { path = "../label-dsl" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+toml = "1"
+clap = { version = "4", features = ["derive", "env"] }
+sha2 = "0.11"
+base64 = "0.23"
+url = "2"
+fastrand = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+hidapi = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

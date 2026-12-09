@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { JobRecord, PrinterRecord } from "@spoolgrid/protocol";
-import { ArrowRightLeft, OctagonAlert, Wrench, X } from "lucide-react";
+import { ArrowRightLeft, OctagonAlert, Stethoscope, Wrench, X } from "lucide-react";
 import type { OperatorActions } from "../hooks/useOperatorActions";
 import { describeFault, formatRelative, rerouteCandidates, roleLabel, shortId, stationLabel } from "../lib/format";
 import type { OperatorAlert } from "../lib/types";
@@ -13,6 +13,7 @@ export function HoldBanner({
   actions,
   now,
   onInspect,
+  onDiagnose,
 }: {
   heldJobs: JobRecord[];
   printers: PrinterRecord[];
@@ -20,6 +21,8 @@ export function HoldBanner({
   actions: OperatorActions;
   now: number;
   onInspect: (jobId: string) => void;
+  /** Opens the Print Doctor for a printer. */
+  onDiagnose?: (printerId: string) => void;
 }) {
   if (heldJobs.length === 0) return null;
 
@@ -46,6 +49,7 @@ export function HoldBanner({
             actions={actions}
             now={now}
             onInspect={onInspect}
+            onDiagnose={onDiagnose}
           />
         ))}
       </ul>
@@ -60,6 +64,7 @@ function HeldJobRow({
   actions,
   now,
   onInspect,
+  onDiagnose,
 }: {
   job: JobRecord;
   alert: OperatorAlert | undefined;
@@ -67,6 +72,7 @@ function HeldJobRow({
   actions: OperatorActions;
   now: number;
   onInspect: (jobId: string) => void;
+  onDiagnose?: (printerId: string) => void;
 }) {
   const candidates = rerouteCandidates(job, printers, alert);
   const [target, setTarget] = useState<string>("");
@@ -104,6 +110,17 @@ function HeldJobRow({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+        {onDiagnose && job.printer_id && (
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Stethoscope className="size-3.5" />}
+            title="Model-specific root cause and step-by-step fix for this printer"
+            onClick={() => onDiagnose(job.printer_id!)}
+          >
+            Run Print Doctor
+          </Button>
+        )}
         <Button
           variant="primary"
           size="sm"

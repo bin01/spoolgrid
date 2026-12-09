@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Code2, LayoutGrid, ScanBarcode } from "lucide-react";
 import { ApiPlayground } from "./components/ApiPlayground";
+import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { FleetGrid } from "./components/FleetGrid";
 import { Header } from "./components/Header";
 import { HoldBanner } from "./components/HoldBanner";
 import { JobDrawer } from "./components/JobDrawer";
 import { JobTable } from "./components/JobTable";
+import { PrinterSetupModal } from "./components/PrinterSetupModal";
 import { QuickDispatch } from "./components/QuickDispatch";
 import { ToastProvider } from "./components/Toaster";
 import { ZplValidator } from "./components/ZplValidator";
@@ -34,6 +36,8 @@ function Dashboard() {
   const now = useNow(1000);
   const [tab, setTab] = useState<TabId>(tabFromHash);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("job"));
+  const [diagnosePrinterId, setDiagnosePrinterId] = useState<string | null>(null);
+  const [setupOpen, setSetupOpen] = useState(false);
 
   // Keep ?job=<id> in the URL so an inspector drawer can be shared with a teammate.
   useEffect(() => {
@@ -67,6 +71,10 @@ function Dashboard() {
   const heldJobs = useMemo(() => relay.jobs.filter((j) => isHeld(j.status)), [relay.jobs]);
   const selectedJob = useMemo(() => relay.jobs.find((j) => j.job_id === selectedJobId) ?? null, [relay.jobs, selectedJobId]);
   const closeDrawer = useCallback(() => setSelectedJobId(null), []);
+  const closeDiagnostics = useCallback(() => setDiagnosePrinterId(null), []);
+  const closeSetup = useCallback(() => setSetupOpen(false), []);
+  // Resolved from the live fleet each render so the Print Doctor tracks telemetry in real time.
+  const diagnosedPrinter = useMemo(() => fleet.find((p) => p.printer_id === diagnosePrinterId) ?? null, [fleet, diagnosePrinterId]);
 
   return (
     <div className="min-h-full">
@@ -79,6 +87,7 @@ function Dashboard() {
         simReachable={relay.simReachable}
         onDropParcel={() => actions.dropParcel()}
         onDisconnectAgent={() => actions.disconnectAgent(6000)}
+        onOpenSetup={() => setSetupOpen(true)}
       />
 
       <div className="border-b border-ink-700 bg-ink-950">
@@ -112,7 +121,15 @@ function Dashboard() {
       <main className="mx-auto max-w-[1480px] px-6 py-5">
         {tab === "floor" && (
           <div className="space-y-4">
-            <HoldBanner heldJobs={heldJobs} printers={fleet} alerts={relay.alerts} actions={actions} now={now} onInspect={setSelectedJobId} />
+            <HoldBanner
+              heldJobs={heldJobs}
+              printers={fleet}
+              alerts={relay.alerts}
+              actions={actions}
+              now={now}
+              onInspect={setSelectedJobId}
+              onDiagnose={setDiagnosePrinterId}
+            />
             <FleetGrid
               printers={fleet}
               source={fleetSource}
@@ -121,6 +138,7 @@ function Dashboard() {
               relayAvailable={relayAvailable}
               actions={actions}
               now={now}
+              onDiagnose={setDiagnosePrinterId}
             />
             <QuickDispatch actions={actions} relayAvailable={relayAvailable} />
             <JobTable jobs={relay.jobs} selectedId={selectedJobId} onSelect={setSelectedJobId} now={now} />
@@ -138,6 +156,16 @@ function Dashboard() {
       </footer>
 
       <JobDrawer job={selectedJob} printers={fleet} actions={actions} onClose={closeDrawer} />
+      <DiagnosticsModal
+        printer={diagnosedPrinter}
+        jobs={relay.jobs}
+        actions={actions}
+        relayAvailable={relayAvailable}
+        now={now}
+        onClose={closeDiagnostics}
+        onInspectJob={setSelectedJobId}
+      />
+      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={fleet} scale={relay.scale} now={now} />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import type { ScaleReading } from "@spoolgrid/protocol";
-import { Cpu, MapPin, Unplug } from "lucide-react";
+import { Cpu, MapPin, PlugZap, Unplug } from "lucide-react";
 import { LOCATION_HINT, LOCATION_ID, RELAY_HTTP } from "../config";
 import { formatRelative } from "../lib/format";
 import type { RelayConnection, SimStatus } from "../lib/types";
@@ -49,6 +49,7 @@ export function Header({
   simReachable,
   onDropParcel,
   onDisconnectAgent,
+  onOpenSetup,
 }: {
   connection: RelayConnection;
   lastSyncMs: number | null;
@@ -58,6 +59,8 @@ export function Header({
   simReachable: boolean;
   onDropParcel: () => Promise<unknown>;
   onDisconnectAgent: () => Promise<unknown>;
+  /** Opens the white-label <PrinterSetup /> preview. */
+  onOpenSetup?: () => void;
 }) {
   const conn = CONNECTION_META[connection];
   const agentState = sim?.connection;
@@ -117,7 +120,15 @@ export function Header({
           </div>
         </div>
 
-        <ScaleReadout reading={scale} now={now} simReachable={simReachable} onDropParcel={onDropParcel} />
+        <div className="flex items-center gap-3">
+          <ScaleReadout reading={scale} now={now} simReachable={simReachable} onDropParcel={onDropParcel} />
+          {onOpenSetup && (
+            <Button size="sm" variant="secondary" icon={<PlugZap className="size-3.5" />} onClick={onOpenSetup} title="Preview the embeddable pairing flow for SaaS integrators">
+              Connect Printer
+              <span className="hidden text-fg-subtle 2xl:inline">/ White-Label Setup</span>
+            </Button>
+          )}
+        </div>
       </div>
     </header>
   );

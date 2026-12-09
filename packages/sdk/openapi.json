@@ -1,0 +1,2757 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
+  "info": {
+    "title": "SpoolGrid Relay API",
+    "version": "0.1.0",
+    "summary": "Deterministic edge print relay for warehouses: route labels to semantic printer roles with honest device confirmation.",
+    "description": "All `/v1/*` endpoints (except `/health`, `/v1/validate/zpl` and signed blob fetches) require `Authorization: Bearer <api key>`. Every response carries `X-Request-Id`.\n\n**Safe retries:** `POST /v1/jobs`, `POST /v1/bundles` and `POST /compat/printnode/printjobs` honour `Idempotency-Key`. Retry 429/502/503/504 only when you sent one. Reroute, cancel, reprint and RPC calls are never safe to retry blindly.",
+    "license": {
+      "name": "Proprietary",
+      "identifier": "LicenseRef-SpoolGrid"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://relay.spoolgrid.io",
+      "description": "Production"
+    },
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Local wrangler dev"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "System"
+    },
+    {
+      "name": "Printing"
+    },
+    {
+      "name": "Jobs"
+    },
+    {
+      "name": "Fleet"
+    },
+    {
+      "name": "ZPL"
+    },
+    {
+      "name": "Agent"
+    },
+    {
+      "name": "PrintNode compatibility"
+    },
+    {
+      "name": "Webhooks"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "tags": [
+          "System"
+        ],
+        "summary": "Liveness probe",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Relay is up.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs": {
+      "post": {
+        "operationId": "printJob",
+        "tags": [
+          "Printing"
+        ],
+        "summary": "Submit a print job",
+        "description": "Routes one document to the online printer serving `role` at `location_id` (optionally pinned to `station_id` / `printer_id`). ZPL is DPI-scaled and PDFs are cropped/rasterized automatically when `auto_transcode` is true. Payloads > 256 KiB are stored in R2 and served to agents only via relay-proxied, HMAC-signed `/v1/blobs/:id` URLs.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Client-generated key (≤255 chars). Replays within the retention window return the original job with `Idempotent-Replayed: true` instead of printing twice. `X-Idempotency-Key` is accepted as an alias.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrintJobRequest"
+              },
+              "examples": {
+                "zpl": {
+                  "summary": "4×6 ZPL shipping label",
+                  "value": {
+                    "location_id": "loc_nj_3pl_01",
+                    "location_hint": "enam",
+                    "station_id": "bench_04",
+                    "role": "shipping_label_4x6",
+                    "source": {
+                      "type": "raw_zpl",
+                      "data": "^XA^PW812^LL1218^FO50,50^A0N,40,40^FDSHIP TO: ACME^FS^FO50,200^BY3^BCN,200,Y,N,N^FD>;>800012345678901234567^FS^XZ",
+                      "source_dpi": 203
+                    },
+                    "doc_tab_overlay": {
+                      "lines": [
+                        "ORDER #10442",
+                        "2 of 3"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay of an earlier request (`deduplicated: true`).",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              },
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/Idempotent-Replayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrintJobResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted and queued for dispatch.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrintJobResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/bundles": {
+      "post": {
+        "operationId": "printBundle",
+        "tags": [
+          "Printing"
+        ],
+        "summary": "Submit an atomic multi-document bundle",
+        "description": "All documents of one order (e.g. 4×6 label + packing slip) are routed to the same `station_id` or none are.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Client-generated key (≤255 chars). Replays within the retention window return the original job with `Idempotent-Replayed: true` instead of printing twice. `X-Idempotency-Key` is accepted as an alias.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrintBundleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              },
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/Idempotent-Replayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrintBundleResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrintBundleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/validate/zpl": {
+      "post": {
+        "operationId": "validateZpl",
+        "tags": [
+          "ZPL"
+        ],
+        "summary": "Validate ZPL II & GS1-128 check digits; optionally scale DPI",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateZplRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validation result (and conversion when `target_dpi` is set).",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateZplResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/status": {
+      "get": {
+        "operationId": "getLocationStatus",
+        "tags": [
+          "Fleet"
+        ],
+        "summary": "Live snapshot of a warehouse: printers, scales, recent jobs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current snapshot.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "tags": [
+          "Jobs"
+        ],
+        "summary": "List recent jobs (newest first)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent jobs.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/jobs/{job_id}": {
+      "get": {
+        "operationId": "getJob",
+        "tags": [
+          "Jobs"
+        ],
+        "summary": "Get one job with latency waterfall and transcode summary",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/jobs/{job_id}/reroute": {
+      "post": {
+        "operationId": "rerouteJob",
+        "tags": [
+          "Jobs"
+        ],
+        "summary": "Operator-approved reroute of a held job to another printer",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RerouteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rerouted.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "cancelJob",
+        "tags": [
+          "Jobs"
+        ],
+        "summary": "Cancel a queued or held job",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/jobs/{job_id}/reprint": {
+      "post": {
+        "operationId": "reprintJob",
+        "tags": [
+          "Jobs"
+        ],
+        "summary": "Re-dispatch a job's retained payload",
+        "description": "Not idempotent: every call prints again. Clients must not retry automatically.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Reprint queued.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/locations/{location_id}/printers/{printer_id}/rpc": {
+      "post": {
+        "operationId": "triggerPrinterRpc",
+        "tags": [
+          "Fleet"
+        ],
+        "summary": "Invoke an allow-listed safe printer RPC",
+        "description": "Only `calibrate_zpl_media` (~JC), `resume_printer` (~PS / IPP Resume-Printer), `refresh_telemetry` (~HS / IPP / spooler probe) and `cancel_job` exist. There is no arbitrary command execution.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "name": "printer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "RPC sent to the bench agent.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/blobs/{blob_id}": {
+      "get": {
+        "operationId": "getBlob",
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Fetch a large document payload (agents only)",
+        "description": "Relay-proxied R2 object, authorised by an HMAC-signed expiring `token`. Raw R2 URLs are never issued.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "blob_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d+\\.[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Payload bytes.",
+            "headers": {
+              "X-Content-SHA256": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/pdf"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/v1/ws/agent": {
+      "get": {
+        "operationId": "connectAgentSocket",
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Bench agent WebSocket",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationIdQuery"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "station_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "426": {
+            "$ref": "#/components/responses/UpgradeRequired"
+          }
+        }
+      }
+    },
+    "/v1/ws/weblink": {
+      "get": {
+        "operationId": "connectWeblinkSocket",
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Zebra Link-OS WebLink WebSocket (zero-PC printers)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationIdQuery"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          },
+          {
+            "name": "printer_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "station_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dpi",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                203,
+                300,
+                600
+              ]
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "roles",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "Comma-separated."
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "426": {
+            "$ref": "#/components/responses/UpgradeRequired"
+          }
+        }
+      }
+    },
+    "/v1/ws/inspector": {
+      "get": {
+        "operationId": "connectInspectorSocket",
+        "tags": [
+          "Fleet"
+        ],
+        "summary": "Live inspector event stream (dashboard)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LocationIdQuery"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols. Streams `snapshot`, `job.updated`, `printer.updated`, `scale.updated` and `operator.alert` events."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "426": {
+            "$ref": "#/components/responses/UpgradeRequired"
+          }
+        }
+      }
+    },
+    "/compat/printnode/printers": {
+      "get": {
+        "operationId": "printNodeListPrinters",
+        "tags": [
+          "PrintNode compatibility"
+        ],
+        "summary": "PrintNode-shaped printer list",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CompatLocation"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Printers in PrintNode's shape.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PrintNodePrinter"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/compat/printnode/scales": {
+      "get": {
+        "operationId": "printNodeListScales",
+        "tags": [
+          "PrintNode compatibility"
+        ],
+        "summary": "PrintNode-shaped scale readings",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CompatLocation"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest scale readings.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PrintNodeScale"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/compat/printnode/printjobs": {
+      "post": {
+        "operationId": "printNodeCreatePrintJob",
+        "tags": [
+          "PrintNode compatibility"
+        ],
+        "summary": "PrintNode-compatible job submission",
+        "description": "Drop-in for `POST https://api.printnode.com/printjobs`. `raw_base64` content containing `^XA` is treated as ZPL; anything else as ESC/POS.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Client-generated key (≤255 chars). Replays within the retention window return the original job with `Idempotent-Replayed: true` instead of printing twice. `X-Idempotency-Key` is accepted as an alias.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CompatLocation"
+          },
+          {
+            "$ref": "#/components/parameters/LocationHintQuery"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrintNodePrintJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created; body is the bare job id (as PrintNode returns an integer id).",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              },
+              "X-SpoolGrid-Job-Status": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatus"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "printEvent": {
+      "post": {
+        "operationId": "receiveWebhookEvent",
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Event delivered to your endpoint",
+        "description": "At-least-once and unordered: de-duplicate on `event_id` and re-order with `sequence_id`. Verify the `SpoolGrid-Signature` header (`t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\">`) against the raw body, e.g. with `verifyWebhookSignature` from `@spoolgrid/sdk`.",
+        "parameters": [
+          {
+            "name": "SpoolGrid-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^t=\\d+(,v1=[0-9a-f]{64})+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEvent"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Acknowledge with any 2xx."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Org API key, e.g. `sg_live_…`."
+      }
+    },
+    "headers": {
+      "X-Request-Id": {
+        "description": "Unique request id; quote it to support.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Idempotent-Replayed": {
+        "description": "`true` when the response replays an earlier request with the same Idempotency-Key.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "true"
+          ]
+        }
+      }
+    },
+    "parameters": {
+      "LocationId": {
+        "name": "location_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "example": "loc_nj_3pl_01"
+      },
+      "LocationIdQuery": {
+        "name": "location_id",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "LocationHintQuery": {
+        "name": "location_hint",
+        "in": "query",
+        "required": false,
+        "description": "Durable Object placement hint (also accepted as `X-Location-Hint`).",
+        "schema": {
+          "$ref": "#/components/schemas/LocationHint"
+        }
+      },
+      "JobId": {
+        "name": "job_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "CompatLocation": {
+        "name": "location_id",
+        "in": "query",
+        "required": false,
+        "description": "Warehouse; may instead be supplied in the body or via `X-SpoolGrid-Location`.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "`INVALID_REQUEST` — malformed JSON or schema validation failure (`details` holds the issues).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "`UNAUTHORIZED` — missing or invalid API key.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "`FORBIDDEN` or `BLOB_TOKEN_INVALID`.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "`JOB_NOT_FOUND`, `PRINTER_NOT_FOUND`, `LOCATION_NOT_FOUND`, `BLOB_NOT_FOUND` or unknown route.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "`IDEMPOTENCY_CONFLICT`, `NO_ONLINE_PRINTER_FOR_ROLE`, `AGENT_OFFLINE` or `INVALID_JOB_TRANSITION`.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body exceeds the size limit.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Unprocessable": {
+        "description": "`TRANSCODE_FAILED`.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "UpgradeRequired": {
+        "description": "Expected a WebSocket upgrade.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "`RATE_LIMITED` — back off and retry (only with an Idempotency-Key for mutations).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "`INTERNAL_ERROR`.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "LocationHint": {
+        "type": "string",
+        "enum": [
+          "wnam",
+          "enam",
+          "sam",
+          "weur",
+          "eeur",
+          "apac",
+          "oc",
+          "afr",
+          "me"
+        ]
+      },
+      "PrinterProtocol": {
+        "type": "string",
+        "enum": [
+          "zpl",
+          "raster_thermal",
+          "pdf_laser",
+          "escpos",
+          "tspl"
+        ]
+      },
+      "PrinterTransport": {
+        "type": "string",
+        "enum": [
+          "tcp_9100",
+          "winspool",
+          "cups_ipp",
+          "zebra_weblink"
+        ]
+      },
+      "PrinterHealthStatus": {
+        "type": "string",
+        "enum": [
+          "online",
+          "offline",
+          "paper_out",
+          "cover_open",
+          "ribbon_out",
+          "paused",
+          "head_overheat",
+          "error"
+        ]
+      },
+      "ConfirmationTier": {
+        "type": "string",
+        "enum": [
+          "device_verified",
+          "spooled_to_os"
+        ],
+        "description": "`device_verified`: the printer itself confirmed (Zebra ~HS over TCP 9100, Zebra WebLink, IPP job-completed). `spooled_to_os`: only the OS spooler accepted it (WinSpool / Rollo / Dymo)."
+      },
+      "FailoverStrategy": {
+        "type": "string",
+        "enum": [
+          "hold_and_notify_operator",
+          "same_station_backup",
+          "pool_round_robin",
+          "fail_fast"
+        ],
+        "description": "`hold_and_notify_operator` (default) never silently moves a shipping label to another packer's bench."
+      },
+      "JobStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "dispatched_to_agent",
+          "spooled_to_os",
+          "device_verified_printed",
+          "held_printer_fault",
+          "held_agent_offline",
+          "rerouted",
+          "cancelled",
+          "failed"
+        ]
+      },
+      "SafeRpcAction": {
+        "type": "string",
+        "enum": [
+          "cancel_job",
+          "calibrate_zpl_media",
+          "resume_printer",
+          "refresh_telemetry"
+        ]
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "UNAUTHORIZED",
+          "FORBIDDEN",
+          "INVALID_REQUEST",
+          "IDEMPOTENCY_CONFLICT",
+          "LOCATION_NOT_FOUND",
+          "PRINTER_NOT_FOUND",
+          "NO_ONLINE_PRINTER_FOR_ROLE",
+          "AGENT_OFFLINE",
+          "BLOB_NOT_FOUND",
+          "BLOB_TOKEN_INVALID",
+          "TRANSCODE_FAILED",
+          "JOB_NOT_FOUND",
+          "INVALID_JOB_TRANSITION",
+          "RATE_LIMITED",
+          "INTERNAL_ERROR"
+        ]
+      },
+      "WebhookEventType": {
+        "type": "string",
+        "enum": [
+          "job.queued",
+          "job.dispatched",
+          "job.printed",
+          "job.held_fault",
+          "job.rerouted",
+          "job.cancelled",
+          "job.failed",
+          "bundle.completed",
+          "printer.alert",
+          "agent.connected",
+          "agent.offline",
+          "scale.reading"
+        ]
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "description": "Validation issues or other structured context."
+              },
+              "request_id": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "ok",
+          "service",
+          "time_ms"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string",
+            "examples": [
+              "spoolgrid-relay"
+            ]
+          },
+          "environment": {
+            "type": "string"
+          },
+          "time_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "PrinterCapabilities": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "transport",
+          "dpi",
+          "media_width_mm",
+          "supports_device_verification"
+        ],
+        "properties": {
+          "protocol": {
+            "$ref": "#/components/schemas/PrinterProtocol"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/PrinterTransport"
+          },
+          "dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300,
+              600
+            ]
+          },
+          "media_width_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "media_height_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "supports_device_verification": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PrinterTelemetry": {
+        "type": "object",
+        "required": [
+          "status",
+          "updated_at_ms"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/PrinterHealthStatus"
+          },
+          "paper_out": {
+            "type": "boolean",
+            "default": false
+          },
+          "cover_open": {
+            "type": "boolean",
+            "default": false
+          },
+          "ribbon_out": {
+            "type": "boolean",
+            "default": false
+          },
+          "paused": {
+            "type": "boolean",
+            "default": false
+          },
+          "head_overheat": {
+            "type": "boolean",
+            "default": false
+          },
+          "labels_remaining": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "raw_hs": {
+            "type": "string",
+            "description": "Raw Zebra ~HS host status response (ZPL printers only)."
+          },
+          "updated_at_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "PrinterRecord": {
+        "type": "object",
+        "required": [
+          "printer_id",
+          "agent_id",
+          "location_id",
+          "station_id",
+          "name",
+          "model",
+          "roles",
+          "capabilities",
+          "telemetry"
+        ],
+        "properties": {
+          "printer_id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "station_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string",
+            "examples": [
+              "Zebra ZD421-300"
+            ]
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "examples": [
+              [
+                "shipping_label_4x6"
+              ]
+            ]
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/PrinterCapabilities"
+          },
+          "telemetry": {
+            "$ref": "#/components/schemas/PrinterTelemetry"
+          }
+        }
+      },
+      "ScaleReading": {
+        "type": "object",
+        "required": [
+          "scale_id",
+          "agent_id",
+          "location_id",
+          "station_id",
+          "model",
+          "weight_grams",
+          "weight_oz",
+          "weight_lb",
+          "stable",
+          "unit_native",
+          "timestamp_ms"
+        ],
+        "properties": {
+          "scale_id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "station_id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "weight_grams": {
+            "type": "number",
+            "minimum": 0
+          },
+          "weight_oz": {
+            "type": "number",
+            "minimum": 0
+          },
+          "weight_lb": {
+            "type": "number",
+            "minimum": 0
+          },
+          "stable": {
+            "type": "boolean"
+          },
+          "unit_native": {
+            "type": "string",
+            "enum": [
+              "g",
+              "kg",
+              "oz",
+              "lb"
+            ]
+          },
+          "timestamp_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "DocumentSource": {
+        "oneOf": [
+          {
+            "title": "Raw ZPL",
+            "type": "object",
+            "required": [
+              "type",
+              "data"
+            ],
+            "properties": {
+              "type": {
+                "const": "raw_zpl"
+              },
+              "data": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source_dpi": {
+                "type": "integer",
+                "enum": [
+                  203,
+                  300
+                ],
+                "default": 203
+              }
+            }
+          },
+          {
+            "title": "Base64 PDF",
+            "type": "object",
+            "required": [
+              "type",
+              "data"
+            ],
+            "properties": {
+              "type": {
+                "const": "pdf_base64"
+              },
+              "data": {
+                "type": "string",
+                "minLength": 1,
+                "contentEncoding": "base64",
+                "contentMediaType": "application/pdf"
+              },
+              "page_size": {
+                "type": "string",
+                "enum": [
+                  "4x6",
+                  "letter",
+                  "a4"
+                ],
+                "default": "letter"
+              }
+            }
+          },
+          {
+            "title": "PDF URL",
+            "type": "object",
+            "required": [
+              "type",
+              "url"
+            ],
+            "properties": {
+              "type": {
+                "const": "pdf_url"
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "page_size": {
+                "type": "string",
+                "enum": [
+                  "4x6",
+                  "letter",
+                  "a4"
+                ],
+                "default": "letter"
+              }
+            }
+          },
+          {
+            "title": "Raw ESC/POS",
+            "type": "object",
+            "required": [
+              "type",
+              "data_base64"
+            ],
+            "properties": {
+              "type": {
+                "const": "raw_escpos"
+              },
+              "data_base64": {
+                "type": "string",
+                "minLength": 1,
+                "contentEncoding": "base64"
+              }
+            }
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "DocTabOverlay": {
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "label_height_inches": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 6
+          }
+        }
+      },
+      "PrintFaultPolicy": {
+        "type": "object",
+        "properties": {
+          "strategy": {
+            "$ref": "#/components/schemas/FailoverStrategy",
+            "default": "hold_and_notify_operator"
+          },
+          "max_wait_ms": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 60000,
+            "default": 8000
+          }
+        }
+      },
+      "Metadata": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "PrintJobRequest": {
+        "type": "object",
+        "required": [
+          "location_id",
+          "role",
+          "source"
+        ],
+        "properties": {
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint",
+            "default": "enam"
+          },
+          "station_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "examples": [
+              "shipping_label_4x6"
+            ]
+          },
+          "printer_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "$ref": "#/components/schemas/DocumentSource"
+          },
+          "doc_tab_overlay": {
+            "$ref": "#/components/schemas/DocTabOverlay"
+          },
+          "auto_transcode": {
+            "type": "boolean",
+            "default": true
+          },
+          "copies": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 1
+          },
+          "on_printer_fault": {
+            "$ref": "#/components/schemas/PrintFaultPolicy"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          }
+        }
+      },
+      "BundleDocumentSpec": {
+        "type": "object",
+        "required": [
+          "role",
+          "source"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "printer_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "$ref": "#/components/schemas/DocumentSource"
+          },
+          "doc_tab_overlay": {
+            "$ref": "#/components/schemas/DocTabOverlay"
+          },
+          "auto_transcode": {
+            "type": "boolean",
+            "default": true
+          },
+          "copies": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 1
+          }
+        }
+      },
+      "PrintBundleRequest": {
+        "type": "object",
+        "required": [
+          "location_id",
+          "station_id",
+          "documents"
+        ],
+        "properties": {
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "location_hint": {
+            "$ref": "#/components/schemas/LocationHint",
+            "default": "enam"
+          },
+          "station_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "documents": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/BundleDocumentSpec"
+            }
+          },
+          "on_printer_fault": {
+            "$ref": "#/components/schemas/PrintFaultPolicy"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          }
+        }
+      },
+      "TranscodeSummary": {
+        "type": "object",
+        "required": [
+          "applied",
+          "operations",
+          "output_format"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "examples": [
+              [
+                "scale_203_to_300_dpi"
+              ]
+            ]
+          },
+          "output_format": {
+            "type": "string",
+            "enum": [
+              "zpl",
+              "pdf",
+              "raster_instructions",
+              "escpos"
+            ]
+          },
+          "source_dpi": {
+            "type": "integer"
+          },
+          "target_dpi": {
+            "type": "integer"
+          }
+        }
+      },
+      "JobLatency": {
+        "type": "object",
+        "required": [
+          "created_at_ms"
+        ],
+        "properties": {
+          "created_at_ms": {
+            "type": "integer"
+          },
+          "dispatched_at_ms": {
+            "type": "integer"
+          },
+          "completed_at_ms": {
+            "type": "integer"
+          },
+          "cloud_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "agent_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hardware_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "JobRecord": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "org_id",
+          "location_id",
+          "role",
+          "status",
+          "failover_strategy",
+          "copies",
+          "payload_bytes",
+          "transcode",
+          "latency"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "bundle_id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "station_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "printer_id": {
+            "type": "string"
+          },
+          "printer_name": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "confirmation_tier": {
+            "$ref": "#/components/schemas/ConfirmationTier"
+          },
+          "fault_reason": {
+            "type": "string",
+            "examples": [
+              "cover_open_during_print"
+            ]
+          },
+          "failover_strategy": {
+            "$ref": "#/components/schemas/FailoverStrategy"
+          },
+          "copies": {
+            "type": "integer"
+          },
+          "payload_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blob_key": {
+            "type": "string"
+          },
+          "transcode": {
+            "$ref": "#/components/schemas/TranscodeSummary"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/JobLatency"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          }
+        }
+      },
+      "BundleRecord": {
+        "type": "object",
+        "required": [
+          "bundle_id",
+          "station_id",
+          "status",
+          "job_ids",
+          "created_at_ms"
+        ],
+        "properties": {
+          "bundle_id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "station_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "completed",
+              "completed_with_failures"
+            ]
+          },
+          "job_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at_ms": {
+            "type": "integer"
+          },
+          "completed_at_ms": {
+            "type": "integer"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          }
+        }
+      },
+      "SiteSnapshot": {
+        "type": "object",
+        "required": [
+          "location_id",
+          "printers",
+          "scales",
+          "recent_jobs"
+        ],
+        "properties": {
+          "location_id": {
+            "type": "string"
+          },
+          "printers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PrinterRecord"
+            }
+          },
+          "scales": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScaleReading"
+            }
+          },
+          "recent_jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobRecord"
+            }
+          }
+        }
+      },
+      "PrintJobResponse": {
+        "type": "object",
+        "required": [
+          "job",
+          "deduplicated"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobRecord"
+          },
+          "deduplicated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PrintBundleResponse": {
+        "type": "object",
+        "required": [
+          "bundle",
+          "jobs",
+          "deduplicated"
+        ],
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/BundleRecord"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobRecord"
+            }
+          },
+          "deduplicated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "JobResponse": {
+        "type": "object",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobRecord"
+          }
+        }
+      },
+      "JobListResponse": {
+        "type": "object",
+        "required": [
+          "jobs"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobRecord"
+            }
+          }
+        }
+      },
+      "SnapshotResponse": {
+        "type": "object",
+        "required": [
+          "snapshot"
+        ],
+        "properties": {
+          "snapshot": {
+            "$ref": "#/components/schemas/SiteSnapshot"
+          }
+        }
+      },
+      "RerouteRequest": {
+        "type": "object",
+        "required": [
+          "target_printer_id"
+        ],
+        "properties": {
+          "target_printer_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "RpcRequest": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/SafeRpcAction"
+          }
+        }
+      },
+      "RpcResponse": {
+        "type": "object",
+        "required": [
+          "rpc_id",
+          "action"
+        ],
+        "properties": {
+          "rpc_id": {
+            "type": "string"
+          },
+          "action": {
+            "$ref": "#/components/schemas/SafeRpcAction"
+          }
+        }
+      },
+      "ValidateZplRequest": {
+        "type": "object",
+        "required": [
+          "zpl"
+        ],
+        "properties": {
+          "zpl": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1048576
+          },
+          "source_dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          },
+          "target_dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          }
+        }
+      },
+      "ZplValidationIssue": {
+        "type": "object",
+        "required": [
+          "severity",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning"
+            ]
+          },
+          "code": {
+            "type": "string",
+            "examples": [
+              "INVALID_SSCC18_CHECK_DIGIT"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ZplValidationResult": {
+        "type": "object",
+        "required": [
+          "valid",
+          "field_count",
+          "barcode_count",
+          "gs1_identifiers",
+          "issues"
+        ],
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "detected_dpi_hint": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          },
+          "field_count": {
+            "type": "integer"
+          },
+          "barcode_count": {
+            "type": "integer"
+          },
+          "gs1_identifiers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZplValidationIssue"
+            }
+          }
+        }
+      },
+      "ZplConversion": {
+        "type": "object",
+        "required": [
+          "source_dpi",
+          "target_dpi",
+          "converted",
+          "zpl"
+        ],
+        "properties": {
+          "source_dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          },
+          "target_dpi": {
+            "type": "integer",
+            "enum": [
+              203,
+              300
+            ]
+          },
+          "converted": {
+            "type": "boolean"
+          },
+          "zpl": {
+            "type": "string"
+          }
+        }
+      },
+      "ValidateZplResponse": {
+        "type": "object",
+        "required": [
+          "validation"
+        ],
+        "properties": {
+          "validation": {
+            "$ref": "#/components/schemas/ZplValidationResult"
+          },
+          "conversion": {
+            "$ref": "#/components/schemas/ZplConversion"
+          }
+        }
+      },
+      "WebhookEvent": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "sequence_id",
+          "type",
+          "org_id",
+          "location_id",
+          "timestamp_ms",
+          "data"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "description": "Deterministic; use it to de-duplicate at-least-once deliveries."
+          },
+          "sequence_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Monotonic per location; use it to re-order unordered deliveries."
+          },
+          "type": {
+            "$ref": "#/components/schemas/WebhookEventType"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "timestamp_ms": {
+            "type": "integer"
+          },
+          "data": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "PrintNodePrinter": {
+        "type": "object",
+        "required": [
+          "id",
+          "computer",
+          "name",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "computer": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connected",
+                  "disconnected"
+                ]
+              }
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "object",
+            "properties": {
+              "dpis": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "protocol": {
+                "$ref": "#/components/schemas/PrinterProtocol"
+              },
+              "transport": {
+                "$ref": "#/components/schemas/PrinterTransport"
+              }
+            }
+          },
+          "default": {
+            "type": "boolean"
+          },
+          "createTimestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "PrintNodeScale": {
+        "type": "object",
+        "required": [
+          "mass",
+          "deviceName",
+          "deviceNum",
+          "computerId"
+        ],
+        "properties": {
+          "mass": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "description": "Micrograms"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "deviceNum": {
+            "type": "integer"
+          },
+          "computerId": {
+            "type": "string"
+          },
+          "vendor": {
+            "type": "string"
+          },
+          "product": {
+            "type": "string"
+          },
+          "count": {
+            "type": "null"
+          },
+          "measurement": {
+            "type": "object",
+            "properties": {
+              "g": {
+                "type": "integer"
+              },
+              "oz": {
+                "type": "integer"
+              },
+              "lb": {
+                "type": "integer"
+              }
+            },
+            "description": "Billionths of each unit."
+          },
+          "clientReportedCreateTimestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ageOfData": {
+            "type": "integer"
+          },
+          "stable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PrintNodePrintJobRequest": {
+        "type": "object",
+        "required": [
+          "printerId",
+          "contentType",
+          "content"
+        ],
+        "properties": {
+          "printerId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "number"
+              }
+            ]
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "contentType": {
+            "type": "string",
+            "enum": [
+              "raw_base64",
+              "pdf_base64",
+              "pdf_uri"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1
+          },
+          "qty": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 1
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "location_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "default": "printnode_compat"
+          }
+        }
+      }
+    }
+  }
+}

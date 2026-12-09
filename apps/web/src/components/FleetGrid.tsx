@@ -1,5 +1,5 @@
 import type { PrinterRecord } from "@spoolgrid/protocol";
-import { Crosshair, DoorOpen, FileX2, Printer, RefreshCw, ShieldCheck, ShieldAlert, Power, Radio } from "lucide-react";
+import { Crosshair, DoorOpen, FileX2, Printer, RefreshCw, ShieldCheck, ShieldAlert, Stethoscope, Power, Radio } from "lucide-react";
 import type { OperatorActions } from "../hooks/useOperatorActions";
 import {
   HEALTH_META,
@@ -23,6 +23,7 @@ export function FleetGrid({
   relayAvailable,
   actions,
   now,
+  onDiagnose,
 }: {
   printers: PrinterRecord[];
   source: "relay" | "simulator" | "none";
@@ -31,6 +32,8 @@ export function FleetGrid({
   relayAvailable: boolean;
   actions: OperatorActions;
   now: number;
+  /** Opens the Print Doctor for a printer. */
+  onDiagnose?: (printerId: string) => void;
 }) {
   const online = printers.filter((p) => p.telemetry.status === "online").length;
 
@@ -69,6 +72,7 @@ export function FleetGrid({
               jobsPrinted={sim?.printers.find((p) => p.printer_id === printer.printer_id)?.jobs_printed}
               actions={actions}
               now={now}
+              onDiagnose={onDiagnose}
             />
           ))}
         </div>
@@ -85,6 +89,7 @@ function PrinterCard({
   jobsPrinted,
   actions,
   now,
+  onDiagnose,
 }: {
   printer: PrinterRecord;
   simulated: boolean;
@@ -93,6 +98,7 @@ function PrinterCard({
   jobsPrinted: number | undefined;
   actions: OperatorActions;
   now: number;
+  onDiagnose?: (printerId: string) => void;
 }) {
   const caps = printer.capabilities;
   const health = HEALTH_META[printer.telemetry.status];
@@ -189,6 +195,17 @@ function PrinterCard({
           >
             {zpl ? "Refresh ~HS" : "Refresh Status"}
           </Button>
+          {onDiagnose && (
+            <Button
+              size="xs"
+              variant={faulted ? "warn" : "ghost"}
+              icon={<Stethoscope className="size-3" />}
+              onClick={() => onDiagnose(printer.printer_id)}
+              title="Print Doctor: model-specific root cause, fix steps and safe actions"
+            >
+              Diagnose
+            </Button>
+          )}
           {printer.telemetry.status === "paused" && (
             <Button size="xs" variant="warn" disabled={!relayAvailable} onClick={() => actions.rpc(printer, "resume_printer")}>
               Resume
