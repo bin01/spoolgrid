@@ -43,6 +43,7 @@ const BUNDLE_COPY: PrintCopy = { sending: "Sending order bundle…", sent: "Orde
 const SLIP_COPY: PrintCopy = { sending: "Sending test page…", sent: "Test page sent", paused: "Test page is paused", failed: "Test page wasn't sent" };
 const RETURN_COPY: PrintCopy = { sending: "Sending return label…", sent: "Return label sent", paused: "Return label is paused", failed: "Return label wasn't sent" };
 const LABEL_COPY: PrintCopy = { sending: "Sending label…", sent: "Label sent", paused: "Label is paused", failed: "Label wasn't sent", inspect: "Inspect job →" };
+const FILE_COPY: PrintCopy = { sending: "Sending file…", sent: "File sent to printer", paused: "Print is paused", failed: "File wasn't sent", inspect: "Inspect →" };
 const REPRINT_COPY: PrintCopy = { sending: "Sending reprint…", sent: "Reprint sent", paused: "Reprint is paused", failed: "Reprint wasn't sent" };
 
 const sentenceCase = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -240,6 +241,29 @@ export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string
       sendReturnLabel: () => {
         const printer = live.current.printers.find((p) => p.roles.includes("return_label_4x6"));
         void submitJob(rolloReturnRequest(printer?.station_id ?? activeStation(), printer?.printer_id), RETURN_COPY);
+      },
+
+      /** Print a user-dropped PDF or ZPL file directly to a chosen printer. */
+      printFile: (input: { kind: "pdf" | "zpl"; content: string; fileName: string; printer: PrinterRecord; copies: number }) => {
+        const loc = getActiveLocation();
+        const role = input.printer.roles[0] ?? (input.kind === "zpl" ? "shipping_label_4x6" : "packing_slip_letter");
+        const pageSize = input.printer.capabilities.media_width_mm <= 110 ? "4x6" : "letter";
+        const req: PrintJobInput = {
+          location_id: loc.location_id,
+          location_hint: loc.location_hint,
+          station_id: input.printer.station_id,
+          role,
+          printer_id: input.printer.printer_id,
+          copies: input.copies,
+          source:
+            input.kind === "zpl"
+              ? { type: "raw_zpl", data: input.content, source_dpi: 203 }
+              : { type: "pdf_base64", data: input.content, page_size: pageSize },
+          auto_transcode: true,
+          on_printer_fault: { strategy: "hold_and_notify_operator" },
+          metadata: { filename: input.fileName, source: "spoolgrid-web-upload" },
+        };
+        void submitJob(req, FILE_COPY);
       },
 
       /** Label Studio / ZPL validator: print this ZPL on a connected label printer (or active bench). */

@@ -842,3 +842,134 @@ describe("user accounts, sessions & warehouses CRUD", () => {
     expect(afterDelete.locations).toEqual([]);
   });
 });
+
+describe("webhooks, SSRF protection, password rotation & rate limits", () => {
+  it("manages webhook endpoints, syncs to shared KV, signs test deliveries, and isolates tenants", async () => {
+    const a = await ok(
+      send("POST", "/v1/auth/signup", { email: "wh-a@test.dev", password: "password-1234", name: "WH A" }, null),
+      201,
+    );
+    const b = await ok(
+      send("POST", "/v1/auth/signup", { email: "wh-b@test.dev", password: "password-1234", name: "WH B" }, null),
+      201,
+    );
+
+    const created = await ok(
+      send(
+        "POST",
+        "/v1/webhooks",
+        {
+          url: "https://hooks.example.com/spoolgrid",
+          description: "WMS fulfillment updates",
+          events: ["job.completed", "job.held_printer_fault"],
+        },
+        a.token,
+      ),
+      201,
+    );
+    expect(created.secret).toMatch(/^whsec_[0-9a-f]{48}$/);
+    expect(created.webhook).toMatchObject({
+      url: "https://hooks.example.com/spoolgrid",
+      events: ["job.completed", "job.held_printer_fault"],
+      active: true,
+    });
+
+    // Shared KV immediately mirrors active subscriptions for workers/relay.
+    const kvSubs = (await env.API_KEYS.get(`wh_org:${a.org.org_id}`, "json")) as Array<{
+      webhook_id: string;
+      secret: string;
+      url: string;
+    }>;
+    expect(kvSubs).toHaveLength(1);
+    expect(kvSubs[0]).toMatchObject({
+      webhook_id: created.webhook.webhook_id,
+      secret: created.secret,
+      url: "https://hooks.example.com/spoolgrid",
+    });
+
+    // Tenant B cannot toggle, test, or delete Tenant A's webhook.
+    await fails(send("PATCH", `/v1/webhooks/${created.webhook.webhook_id}`, { active: false }, b.token), 404);
+    await fails(api(`/v1/webhooks/${created.webhook.webhook_id}`, { method: "DELETE", key: b.token }), 404);
+
+    // Test delivery signs with `SpoolGrid-Signature: t=...,v1=...`.
+    let capturedHeaders: Headers | null = null;
+    let capturedBody = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
+      capturedHeaders = new Headers(init?.headers);
+      capturedBody = String(init?.body ?? "");
+      return new Response("ok", { status: 200 });
+    });
+    const testRes = await ok(send("POST", `/v1/webhooks/${created.webhook.webhook_id}/test`, {}, a.token));
+    fetchSpy.mockRestore();
+    expect(testRes).toMatchObject({ ok: true, status: 200 });
+    expect(capturedHeaders!.get("SpoolGrid-Signature")).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+    expect(capturedHeaders!.get("X-SpoolGrid-Event")).toBe("webhook.test");
+    expect(JSON.parse(capturedBody)).toMatchObject({ type: "webhook.test", org_id: a.org.org_id });
+
+    // Pausing removes it from shared KV; deleting cleans up D1.
+    await ok(send("PATCH", `/v1/webhooks/${created.webhook.webhook_id}`, { active: false }, a.token));
+    expect(await env.API_KEYS.get(`wh_org:${a.org.org_id}`, "json")).toBeNull();
+    await ok(api(`/v1/webhooks/${created.webhook.webhook_id}`, { method: "DELETE", key: a.token }));
+    const listed = await ok(api("/v1/webhooks", { key: a.token }));
+    expect(listed.webhooks).toEqual([]);
+  });
+
+  it("blocks SSRF webhook targets in production and attaches security headers", async () => {
+    const { assertSafeWebhookUrl } = await import("../src/security");
+    expect(() => assertSafeWebhookUrl("http://hooks.example.com/cb", false)).toThrow(/HTTPS/);
+    expect(() => assertSafeWebhookUrl("https://169.254.169.254/latest/meta-data", false)).toThrow(/private networks/);
+    expect(() => assertSafeWebhookUrl("https://127.0.0.1/internal", false)).toThrow(/localhost/);
+    expect(() => assertSafeWebhookUrl("https://10.0.0.5/hook", false)).toThrow(/private networks/);
+    expect(() => assertSafeWebhookUrl("https://user:pass@hooks.example.com/cb", false)).toThrow(/credentials/);
+    expect(assertSafeWebhookUrl("https://hooks.example.com/spoolgrid", false).hostname).toBe("hooks.example.com");
+
+    const res = await api("/health", { key: null });
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+  });
+
+  it("changes password, revokes other sessions, and rate-limits repeated failed logins", async () => {
+    const s1 = await ok(
+      send("POST", "/v1/auth/signup", { email: "pw@test.dev", password: "old-password-1", name: "PW User" }, null),
+      201,
+    );
+    const s2 = await ok(
+      send("POST", "/v1/auth/login", { email: "pw@test.dev", password: "old-password-1" }, null),
+      200,
+    );
+
+    const changed = await ok(
+      send("POST", "/v1/auth/password", { current_password: "old-password-1", new_password: "new-password-2" }, s1.token),
+    );
+    expect(changed).toMatchObject({ updated: true, revoked_other_sessions: 1 });
+
+    // Other session is revoked in both D1 and KV; current session still works.
+    await fails(api("/v1/auth/me", { key: s2.token }), 401);
+    expect(await relayRecord(s2.token)).toBeNull();
+    await ok(api("/v1/auth/me", { key: s1.token }));
+
+    // New password works, old password rejected.
+    await fails(send("POST", "/v1/auth/login", { email: "pw@test.dev", password: "old-password-1" }, null), 401);
+    await ok(send("POST", "/v1/auth/login", { email: "pw@test.dev", password: "new-password-2" }, null));
+
+    // Repeated failed logins from one IP hit HTTP 429 RATE_LIMITED.
+    for (let i = 0; i < 12; i++) {
+      await api("/v1/auth/login", {
+        method: "POST",
+        key: null,
+        headers: { "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify({ email: "ratelimit@test.dev", password: "wrong-password" }),
+      });
+    }
+    const limited = await fails(
+      api("/v1/auth/login", {
+        method: "POST",
+        key: null,
+        headers: { "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify({ email: "ratelimit@test.dev", password: "wrong-password" }),
+      }),
+      429,
+    );
+    expect(limited.code).toBe("RATE_LIMITED");
+  });
+});

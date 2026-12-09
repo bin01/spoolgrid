@@ -1,9 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { AuthScreen, WarehouseOnboarding } from "./components/AuthScreen";
 import type { DeveloperSection } from "./components/Developers";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TopBar, type ViewId } from "./components/Header";
 import { JobDrawer } from "./components/JobDrawer";
 import { Overview } from "./components/Overview";
+import { PrintFileModal } from "./components/PrintFileModal";
 import { PrinterDrawer } from "./components/PrinterDrawer";
 import { PrinterSetupModal } from "./components/PrinterSetupModal";
 import { ToastProvider } from "./components/Toaster";
@@ -24,7 +26,7 @@ interface Route {
 }
 
 const DEFAULT_ROUTE: Route = { view: "overview", devSection: "keys" };
-const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "zpl", "warehouses", "embed", "plan"]);
+const DEV_SECTIONS = new Set<string>(["keys", "webhooks", "quickstart", "zpl", "warehouses", "embed", "plan"]);
 
 function parseHash(rawHash = window.location.hash): Route {
   const clean = rawHash.replace(/^#\/?/, "").split("?")[0] ?? "";
@@ -67,6 +69,14 @@ function Console() {
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("job"));
   const [selectedPrinterId, setSelectedPrinterId] = useState<string | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [printFileOpen, setPrintFileOpen] = useState(false);
+  const [printFilePrinterId, setPrintFilePrinterId] = useState<string | null>(null);
+
+  const openPrintFile = useCallback((printerId: string | null = null) => {
+    setSelectedPrinterId(null);
+    setPrintFilePrinterId(printerId);
+    setPrintFileOpen(true);
+  }, []);
 
   const inspectJob = useCallback((jobId: string) => {
     setSelectedPrinterId(null);
@@ -139,6 +149,7 @@ function Console() {
   const closeJobDrawer = useCallback(() => setSelectedJobId(null), []);
   const closePrinterDrawer = useCallback(() => setSelectedPrinterId(null), []);
   const closeSetup = useCallback(() => setSetupOpen(false), []);
+  const closePrintFile = useCallback(() => setPrintFileOpen(false), []);
 
   if (session.status === "loading") {
     return (
@@ -186,6 +197,7 @@ function Console() {
             canCreateLocation={!session.offlineFallback}
             onSelectLocation={session.selectLocation}
             onCreateLocation={session.createLocation}
+            onRenameLocation={session.renameLocation}
             relay={relay}
             actions={actions}
             now={now}
@@ -194,6 +206,7 @@ function Console() {
             onInspectJob={inspectJob}
             onInspectPrinter={inspectPrinter}
             onAddPrinter={() => setSetupOpen(true)}
+            onPrintFile={() => openPrintFile(null)}
           />
         )}
 
@@ -216,7 +229,23 @@ function Console() {
       </main>
 
       <JobDrawer job={selectedJob} printers={relay.printers} actions={actions} now={now} onClose={closeJobDrawer} onInspectPrinter={inspectPrinter} />
-      <PrinterDrawer printer={selectedPrinter} jobs={relay.jobs} actions={actions} relayAvailable={relayAvailable} now={now} onClose={closePrinterDrawer} onInspectJob={inspectJob} />
+      <PrinterDrawer
+        printer={selectedPrinter}
+        jobs={relay.jobs}
+        actions={actions}
+        relayAvailable={relayAvailable}
+        now={now}
+        onClose={closePrinterDrawer}
+        onInspectJob={inspectJob}
+        onPrintFile={(id) => openPrintFile(id)}
+      />
+      <PrintFileModal
+        open={printFileOpen}
+        onClose={closePrintFile}
+        printers={relay.printers}
+        defaultPrinterId={printFilePrinterId}
+        actions={actions}
+      />
       <PrinterSetupModal
         open={setupOpen}
         onClose={closeSetup}
@@ -235,8 +264,10 @@ function Console() {
 
 export function App() {
   return (
-    <ToastProvider>
-      <Console />
-    </ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>
+        <Console />
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

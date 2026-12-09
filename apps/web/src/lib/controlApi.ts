@@ -205,6 +205,22 @@ function normalizeTemplate(raw: unknown): LabelTemplate {
   };
 }
 
+function normalizeWebhook(raw: unknown): WebhookRecord {
+  const r = isRecord(raw) ? raw : {};
+  return {
+    webhook_id: str(r.webhook_id),
+    org_id: str(r.org_id),
+    url: str(r.url),
+    description: str(r.description),
+    secret_preview: str(r.secret_preview),
+    events: Array.isArray(r.events) ? r.events.filter((x): x is string => typeof x === "string") : ["*"],
+    active: r.active !== false,
+    created_at_ms: num(r.created_at_ms),
+    last_delivery_at_ms: typeof r.last_delivery_at_ms === "number" ? r.last_delivery_at_ms : null,
+    last_delivery_status: typeof r.last_delivery_status === "number" ? r.last_delivery_status : null,
+  };
+}
+
 export function normalizeOverview(raw: unknown): OrgOverview {
   const b = isRecord(raw) ? raw : {};
   const list = (v: unknown) => (Array.isArray(v) ? v : []);
@@ -249,6 +265,27 @@ export interface AuthResponse {
   user: AuthUser;
   org: Org;
   locations: OrgLocation[];
+}
+
+export interface WebhookRecord {
+  webhook_id: string;
+  org_id: string;
+  url: string;
+  description: string;
+  secret_preview: string;
+  events: string[];
+  active: boolean;
+  created_at_ms: number;
+  last_delivery_at_ms: number | null;
+  last_delivery_status: number | null;
+}
+
+export interface WebhookTestResult {
+  ok: boolean;
+  status: number;
+  latency_ms: number;
+  event_id: string;
+  error?: string;
 }
 
 export interface MeResponse {
@@ -346,6 +383,43 @@ export const control = {
 
   async deleteLocation(locationId: string): Promise<void> {
     await call(`/v1/locations/${encodeURIComponent(locationId)}`, { method: "DELETE" }, "Failed to delete warehouse");
+  },
+
+  async changePassword(input: { current_password: string; new_password: string }): Promise<{ updated: true; revoked_other_sessions: number }> {
+    const body = await call("/v1/auth/password", { method: "POST", body: input }, "Couldn't change password");
+    const b = isRecord(body) ? body : {};
+    return { updated: true, revoked_other_sessions: num(b.revoked_other_sessions, 0) };
+  },
+
+  async listWebhooks(): Promise<WebhookRecord[]> {
+    const list = get(await call("/v1/webhooks", {}, "Failed to load webhooks"), "webhooks");
+    return Array.isArray(list) ? list.map(normalizeWebhook) : [];
+  },
+
+  async createWebhook(input: { url: string; description?: string; events?: string[] }): Promise<{ webhook: WebhookRecord; secret: string }> {
+    const body = await call("/v1/webhooks", { method: "POST", body: input }, "Failed to create webhook");
+    return { webhook: normalizeWebhook(get(body, "webhook")), secret: str(get(body, "secret")) };
+  },
+
+  async updateWebhook(webhookId: string, input: { active?: boolean; url?: string; description?: string; events?: string[] }): Promise<WebhookRecord> {
+    const body = await call(`/v1/webhooks/${encodeURIComponent(webhookId)}`, { method: "PATCH", body: input }, "Failed to update webhook");
+    return normalizeWebhook(get(body, "webhook"));
+  },
+
+  async deleteWebhook(webhookId: string): Promise<void> {
+    await call(`/v1/webhooks/${encodeURIComponent(webhookId)}`, { method: "DELETE" }, "Failed to delete webhook");
+  },
+
+  async testWebhook(webhookId: string): Promise<WebhookTestResult> {
+    const body = await call(`/v1/webhooks/${encodeURIComponent(webhookId)}/test`, { method: "POST", body: {}, timeoutMs: 12_000 }, "Webhook test failed");
+    const b = isRecord(body) ? body : {};
+    return {
+      ok: b.ok === true,
+      status: num(b.status, 0),
+      latency_ms: num(b.latency_ms, 0),
+      event_id: str(b.event_id),
+      error: typeof b.error === "string" ? b.error : undefined,
+    };
   },
 
   async getOrg(): Promise<OrgOverview> {

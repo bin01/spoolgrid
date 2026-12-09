@@ -162,11 +162,16 @@ export function mediaLabel(caps: PrinterCapabilities): string {
   return h ? `${fmt(w)}×${fmt(h)} in` : `${fmt(w)} in`;
 }
 
-/** `bench_04` → `Bench 4`. */
+/** `bench_04` → `Bench 4`; `snehals_desk` → `Snehals Desk`. */
 export function stationLabel(stationId: string | undefined): string {
   if (!stationId) return "—";
   const m = stationId.match(/^bench_0*(\d+)$/);
-  return m ? `Bench ${m[1]}` : stationId.replace(/_/g, " ");
+  if (m) return `Bench ${m[1]}`;
+  return stationId
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
 
 // ---------------------------------------------------------------------------

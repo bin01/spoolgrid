@@ -19,6 +19,7 @@ import {
   verifyBlobToken,
   type AuthContext,
 } from "./auth";
+import { SECURITY_HEADERS, signWebhookPayload, validateSafeExternalUrl } from "./security";
 import type { PreparedPayload, RelayFailure, SiteRelayDO } from "./site-relay-do";
 import { logJson, resolveLocationHint, siteRelayName, utf8ByteLength } from "./util";
 
@@ -205,6 +206,7 @@ function withCors(response: Response, requestId: string): Response {
   if (response.status === 101) return response; // WebSocket upgrade
   const out = new Response(response.body, response);
   for (const [name, value] of Object.entries(CORS_HEADERS)) out.headers.set(name, value);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) out.headers.set(name, value);
   out.headers.set("X-Request-Id", requestId);
   return out;
 }
@@ -320,11 +322,16 @@ async function prepareDocument(
   let contentType: string;
   let stripped: DocumentSource;
   switch (source.type) {
-    case "pdf_url":
+    case "pdf_url": {
+      const badUrl = validateSafeExternalUrl(source.url, env.ENVIRONMENT === "development");
+      if (badUrl) {
+        throw new HttpError(SpoolGridErrorCode.INVALID_REQUEST, `Invalid pdf_url: ${badUrl}`);
+      }
       return {
         prepared: { payloadBytes: 0, inlinePayload: source.url },
         source,
       };
+    }
     case "raw_zpl":
       stored = source.data;
       bytes = new TextEncoder().encode(source.data);
@@ -765,23 +772,92 @@ export default {
     }
   },
 
-  /** Webhook queue consumer: structured logs of delivered events for local dev. */
-  async queue(batch, _env): Promise<void> {
+  /**
+   * Webhook queue consumer: looks up subscribed HTTPS endpoints for `event.org_id` in shared KV,
+   * signs payloads with HMAC-SHA256 (`SpoolGrid-Signature: t=…,v1=…`), and retries transient 5xx/network errors.
+   */
+  async queue(batch, env): Promise<void> {
+    const cache = new Map<string, Array<{ webhook_id: string; url: string; secret: string; events: string[]; active: boolean }>>();
+    const allowLocalDev = env.ENVIRONMENT === "development";
+
     for (const message of batch.messages) {
       const event = message.body;
-      logJson("info", "webhook.delivered", {
-        queue: batch.queue,
-        message_id: message.id,
-        attempts: message.attempts,
-        sequence_id: event.sequence_id,
-        event_id: event.event_id,
-        type: event.type,
-        org_id: event.org_id,
-        location_id: event.location_id,
-        timestamp_ms: event.timestamp_ms,
-        data: event.data,
-      });
-      message.ack();
+      let subs = cache.get(event.org_id);
+      if (subs === undefined) {
+        try {
+          const raw = await env.API_KEYS.get(`wh_org:${event.org_id}`, { type: "json", cacheTtl: 30 });
+          subs = Array.isArray(raw) ? raw : [];
+        } catch {
+          subs = [];
+        }
+        cache.set(event.org_id, subs);
+      }
+
+      const matching = subs.filter(
+        (s) => s.active && (s.events.includes("*") || s.events.includes(event.type)),
+      );
+
+      if (matching.length === 0) {
+        logJson("info", "webhook.no_subscribers", {
+          queue: batch.queue,
+          sequence_id: event.sequence_id,
+          event_id: event.event_id,
+          type: event.type,
+          org_id: event.org_id,
+        });
+        message.ack();
+        continue;
+      }
+
+      const rawBody = JSON.stringify(event);
+      const tsSec = Math.floor(Date.now() / 1000);
+      let shouldRetry = false;
+
+      for (const sub of matching) {
+        const unsafe = validateSafeExternalUrl(sub.url, allowLocalDev);
+        if (unsafe) {
+          logJson("warn", "webhook.blocked_unsafe_url", { webhook_id: sub.webhook_id, reason: unsafe });
+          continue;
+        }
+        try {
+          const signature = await signWebhookPayload(rawBody, sub.secret, tsSec);
+          const res = await fetch(sub.url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "User-Agent": "SpoolGrid-Webhooks/1.0",
+              "SpoolGrid-Signature": signature,
+              "X-SpoolGrid-Event": event.type,
+              "X-SpoolGrid-Delivery": event.event_id,
+            },
+            body: rawBody,
+            signal: AbortSignal.timeout(8_000),
+          });
+          logJson(res.ok ? "info" : "warn", "webhook.delivery", {
+            webhook_id: sub.webhook_id,
+            event_id: event.event_id,
+            type: event.type,
+            status: res.status,
+            attempts: message.attempts,
+          });
+          if (res.status >= 500 || res.status === 429) shouldRetry = true;
+        } catch (err) {
+          logJson("warn", "webhook.delivery_error", {
+            webhook_id: sub.webhook_id,
+            event_id: event.event_id,
+            type: event.type,
+            attempts: message.attempts,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          shouldRetry = true;
+        }
+      }
+
+      if (shouldRetry && message.attempts < 5) {
+        message.retry({ delaySeconds: Math.min(300, 10 * 2 ** (message.attempts - 1)) });
+      } else {
+        message.ack();
+      }
     }
   },
 } satisfies ExportedHandler<Env, WebhookEvent>;

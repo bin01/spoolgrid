@@ -280,3 +280,48 @@ export async function handleLogout(env: ControlEnv, auth: AuthContext) {
   }
   return { logged_out: true };
 }
+
+export const ChangePasswordSchema = z
+  .object({
+    current_password: z.string().min(1).max(200),
+    new_password: z.string().min(8, "New password must be at least 8 characters.").max(200),
+  })
+  .strict();
+
+export async function handleChangePassword(
+  env: ControlEnv,
+  auth: AuthContext,
+  body: z.infer<typeof ChangePasswordSchema>,
+) {
+  if (!auth.user) {
+    throw new HttpError(SpoolGridErrorCode.FORBIDDEN, "Password changes require a signed-in user session.");
+  }
+  const row = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?")
+    .bind(auth.user.user_id)
+    .first<UserRow>();
+  if (!row) {
+    throw new HttpError(SpoolGridErrorCode.UNAUTHORIZED, "Account not found.");
+  }
+  const valid = await verifyPassword(body.current_password, row.password_hash, row.password_salt);
+  if (!valid) {
+    throw new HttpError(SpoolGridErrorCode.UNAUTHORIZED, "Current password is incorrect.");
+  }
+  const { hash, salt } = await hashPassword(body.new_password);
+  await env.DB.prepare("UPDATE users SET password_hash = ?, password_salt = ? WHERE user_id = ?")
+    .bind(hash, salt, row.user_id)
+    .run();
+
+  // Revoke all other active sessions for this user so stolen sessions die immediately.
+  const { results } = await env.DB.prepare(
+    "SELECT token_hash FROM sessions WHERE user_id = ? AND token_hash != ?",
+  )
+    .bind(row.user_id, auth.sessionTokenHash ?? "")
+    .all<{ token_hash: string }>();
+
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+    .bind(row.user_id, auth.sessionTokenHash ?? "")
+    .run();
+  await Promise.all(results.map((r) => env.API_KEYS.delete(`key:${r.token_hash}`)));
+
+  return { updated: true, revoked_other_sessions: results.length };
+}

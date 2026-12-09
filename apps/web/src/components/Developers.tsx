@@ -1,4 +1,4 @@
-import { Building2, Code2, CreditCard, KeyRound, Layers, ScanBarcode } from "lucide-react";
+import { Building2, Code2, CreditCard, KeyRound, Layers, ScanBarcode, Webhook } from "lucide-react";
 import type { ActiveLocation } from "../config";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
 import type { OperatorActions } from "../hooks/useOperatorActions";
@@ -6,13 +6,15 @@ import type { RelayView } from "../hooks/useRelay";
 import { ApiPlayground } from "./ApiPlayground";
 import { EmbedSetupSection } from "./EmbedSetupSection";
 import { ApiKeysSection, CustomerWarehousesSection, PlanUsageSection, PreviewNotice, SectionTitle, useOrgOverview } from "./TenantAdmin";
+import { WebhooksSection } from "./WebhooksSection";
 import { ZplValidator } from "./ZplValidator";
 import { Card, cx } from "./ui";
 
-export type DeveloperSection = "keys" | "quickstart" | "zpl" | "warehouses" | "embed" | "plan";
+export type DeveloperSection = "keys" | "webhooks" | "quickstart" | "zpl" | "warehouses" | "embed" | "plan";
 
 const SECTIONS: Array<{ id: DeveloperSection; label: string; icon: typeof KeyRound }> = [
   { id: "keys", label: "API Keys", icon: KeyRound },
+  { id: "webhooks", label: "Webhooks", icon: Webhook },
   { id: "quickstart", label: "Quickstart & Migration", icon: Code2 },
   { id: "zpl", label: "ZPL Validator", icon: ScanBarcode },
   { id: "warehouses", label: "Customer Warehouses", icon: Building2 },
@@ -82,6 +84,8 @@ export function Developers({
         <div className="min-w-0 space-y-5">
           {section === "quickstart" ? (
             <ApiPlayground activeLocation={activeLocation} upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} onInspectJob={onInspectJob} />
+          ) : section === "webhooks" ? (
+            <WebhooksSection controlPlane={controlPlane} now={now} />
           ) : section === "zpl" ? (
             <div className="space-y-5">
               <SectionTitle title="Raw ZPL validator">

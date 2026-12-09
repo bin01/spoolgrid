@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { LocationHintSchema, type LocationHint, type PrinterRecord, type ScaleReading } from "@spoolgrid/protocol";
-import { Check, ChevronDown, Plus, Shield, ShieldCheck, Stethoscope } from "lucide-react";
+import { Check, ChevronDown, CircleCheck, Pencil, Plus, Shield, ShieldCheck, Stethoscope } from "lucide-react";
 import type { ActiveLocation } from "../config";
 import type { OperatorActions } from "../hooks/useOperatorActions";
 import type { RelayView } from "../hooks/useRelay";
@@ -33,6 +33,7 @@ export function Overview({
   canCreateLocation,
   onSelectLocation,
   onCreateLocation,
+  onRenameLocation,
   relay,
   actions,
   now,
@@ -41,12 +42,14 @@ export function Overview({
   onInspectJob,
   onInspectPrinter,
   onAddPrinter,
+  onPrintFile,
 }: {
   activeLocation: ActiveLocation;
   locations: OrgLocation[];
   canCreateLocation: boolean;
   onSelectLocation: (locationId: string) => void;
   onCreateLocation: (input: { name: string; location_hint: LocationHint }) => Promise<OrgLocation>;
+  onRenameLocation: (locationId: string, name: string) => Promise<OrgLocation>;
   relay: RelayView;
   actions: OperatorActions;
   now: number;
@@ -55,10 +58,12 @@ export function Overview({
   onInspectJob: (jobId: string) => void;
   onInspectPrinter: (printerId: string) => void;
   onAddPrinter: () => void;
+  onPrintFile: () => void;
 }) {
   const { printers, jobs } = relay;
   const ready = printers.filter((p) => p.telemetry.status === "online").length;
   const heldJobs = jobs.filter((j) => isHeld(j.status));
+  const showQuickstart = relayAvailable && (printers.length === 0 || jobs.length === 0);
 
   return (
     <div className="space-y-8">
@@ -70,6 +75,7 @@ export function Overview({
             canCreate={canCreateLocation}
             onSelect={onSelectLocation}
             onCreate={onCreateLocation}
+            onRename={onRenameLocation}
           />
           <p className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-muted">
             <span>{fleetSummary(relay, ready)}</span>
@@ -79,8 +85,18 @@ export function Overview({
             <ScaleInline reading={relay.scale} weighing={relay.weighing} now={now} />
           </p>
         </div>
-        <SendTestPrint actions={actions} printers={printers} disabled={!relayAvailable} />
+        <SendTestPrint actions={actions} printers={printers} disabled={!relayAvailable} onPrintFile={onPrintFile} />
       </div>
+
+      {showQuickstart && (
+        <GettingStartedStrip
+          locationName={activeLocation.name}
+          hasPrinters={printers.length > 0}
+          onAddPrinter={onAddPrinter}
+          onPrintFile={onPrintFile}
+          onSendTest={actions.sendSmartTestPrint}
+        />
+      )}
 
       <HoldBanner heldJobs={heldJobs} printers={printers} alerts={relay.alerts} actions={actions} now={now} onInspectJob={onInspectJob} onInspectPrinter={onInspectPrinter} />
 
@@ -120,6 +136,63 @@ export function Overview({
   );
 }
 
+function GettingStartedStrip({
+  locationName,
+  hasPrinters,
+  onAddPrinter,
+  onPrintFile,
+  onSendTest,
+}: {
+  locationName: string;
+  hasPrinters: boolean;
+  onAddPrinter: () => void;
+  onPrintFile: () => void;
+  onSendTest: () => void;
+}) {
+  return (
+    <Card className="p-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <ol className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+          <li className="flex items-center gap-2 text-muted">
+            <CircleCheck className="size-4 text-ok-ink" aria-hidden />
+            <span>Location ready ({locationName})</span>
+          </li>
+          <li className={cx("flex items-center gap-2", hasPrinters ? "text-muted" : "font-medium text-ink")}>
+            {hasPrinters ? (
+              <CircleCheck className="size-4 text-ok-ink" aria-hidden />
+            ) : (
+              <span className="num flex size-4 items-center justify-center rounded-full bg-brand text-2xs font-semibold text-white">2</span>
+            )}
+            <span>Connect a printer</span>
+          </li>
+          <li className={cx("flex items-center gap-2", hasPrinters ? "font-medium text-ink" : "text-subtle")}>
+            <span className={cx("num flex size-4 items-center justify-center rounded-full text-2xs font-semibold", hasPrinters ? "bg-brand text-white" : "border border-line-strong text-subtle")}>
+              3
+            </span>
+            <span>Send your first print</span>
+          </li>
+        </ol>
+        <div className="flex items-center gap-2">
+          {!hasPrinters ? (
+            <Button size="sm" variant="primary" onClick={onAddPrinter}>
+              Add printer
+            </Button>
+          ) : (
+            <>
+              <Button size="sm" onClick={onPrintFile}>
+                Print a file
+              </Button>
+              <Button size="sm" variant="primary" onClick={onSendTest}>
+                Send test print
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Warehouse / Location switcher (backed by real D1 locations)
 // ---------------------------------------------------------------------------
@@ -130,18 +203,39 @@ function LocationSwitcher({
   canCreate,
   onSelect,
   onCreate,
+  onRename,
 }: {
   activeLocation: ActiveLocation;
   locations: OrgLocation[];
   canCreate: boolean;
   onSelect: (locationId: string) => void;
   onCreate: (input: { name: string; location_hint: LocationHint }) => Promise<OrgLocation>;
+  onRename: (locationId: string, name: string) => Promise<OrgLocation>;
 }) {
   const toast = useToast();
   const [creating, setCreating] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameText, setRenameText] = useState(activeLocation.name);
   const [name, setName] = useState("");
   const [region, setRegion] = useState<LocationHint>(guessRegion);
   const [saving, setSaving] = useState(false);
+
+  const submitRename = async (e: React.FormEvent, close: () => void) => {
+    e.preventDefault();
+    const trimmed = renameText.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    try {
+      const updated = await onRename(activeLocation.location_id, trimmed);
+      setRenaming(false);
+      close();
+      toast.success(`Renamed to ${updated.name}`);
+    } catch (err) {
+      toast.error("Couldn't rename location", explainError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent, close: () => void) => {
     e.preventDefault();
@@ -206,15 +300,50 @@ function LocationSwitcher({
 
           {canCreate && (
             <div className="mt-1.5 border-t border-line pt-1.5">
-              {!creating ? (
-                <button
-                  type="button"
-                  onClick={() => setCreating(true)}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-brand hover:bg-brand-soft/70"
-                >
-                  <Plus className="size-4" aria-hidden />
-                  New location
-                </button>
+              {!creating && !renaming ? (
+                <div className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameText(activeLocation.name);
+                      setRenaming(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-muted hover:bg-tint hover:text-ink"
+                  >
+                    <Pencil className="size-3.5" aria-hidden />
+                    Rename “{activeLocation.name}”
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreating(true)}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-brand hover:bg-brand-soft/70"
+                  >
+                    <Plus className="size-4" aria-hidden />
+                    New location
+                  </button>
+                </div>
+              ) : renaming ? (
+                <form className="space-y-2 p-2" onSubmit={(e) => void submitRename(e, close)}>
+                  <div>
+                    <Label htmlFor="rename-loc-name">Rename location</Label>
+                    <input
+                      id="rename-loc-name"
+                      autoFocus
+                      required
+                      value={renameText}
+                      onChange={(e) => setRenameText(e.target.value)}
+                      className={cx(inputClass, "mt-1")}
+                    />
+                  </div>
+                  <div className="flex justify-end gap-1.5">
+                    <Button size="sm" variant="ghost" onClick={() => setRenaming(false)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" variant="primary" loading={saving} disabled={!renameText.trim()}>
+                      Save
+                    </Button>
+                  </div>
+                </form>
               ) : (
                 <form className="space-y-2.5 p-2" onSubmit={(e) => void submit(e, close)}>
                   <div>
@@ -299,7 +428,17 @@ function ScaleInline({ reading, weighing, now }: { reading: ScaleReading | null;
 // Send test print: smart primary action; explicit options behind the chevron
 // ---------------------------------------------------------------------------
 
-function SendTestPrint({ actions, printers, disabled }: { actions: OperatorActions; printers: PrinterRecord[]; disabled: boolean }) {
+function SendTestPrint({
+  actions,
+  printers,
+  disabled,
+  onPrintFile,
+}: {
+  actions: OperatorActions;
+  printers: PrinterRecord[];
+  disabled: boolean;
+  onPrintFile: () => void;
+}) {
   const noPrinters = printers.length === 0;
   const off = disabled || noPrinters;
   const why = disabled ? "The print service isn't reachable right now" : noPrinters ? "Connect a printer first" : undefined;
@@ -313,17 +452,26 @@ function SendTestPrint({ actions, printers, disabled }: { actions: OperatorActio
         Send test print
       </button>
       <Popover
-        label="Test prints"
+        label="Print options"
         role="menu"
         width={340}
         trigger={(props) => (
-          <button type="button" {...props} disabled={off} aria-label="Choose a test print" className={buttonClass("primary", "md", "rounded-l-none border-l border-white/25 px-2")}>
+          <button type="button" {...props} disabled={off} aria-label="More print options" className={buttonClass("primary", "md", "rounded-l-none border-l border-white/25 px-2")}>
             <ChevronDown className="size-4" aria-hidden />
           </button>
         )}
       >
         {(close) => (
           <div className="p-1.5">
+            <MenuItem
+              title="Print a PDF or ZPL file…"
+              description="Drop any PDF document or thermal ZPL label from your computer."
+              onSelect={() => {
+                close();
+                onPrintFile();
+              }}
+            />
+            <div className="my-1 border-t border-line" />
             <MenuItem
               title="Test Packing Slip (PDF)"
               description="Prints a sample letter-size packing slip on a laser or office printer."

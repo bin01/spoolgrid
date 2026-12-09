@@ -9,7 +9,7 @@ export interface AuthContext {
 export const DEV_API_KEY = "sg_dev_local_key";
 export const BLOB_TOKEN_TTL_MS = 15 * 60_000;
 
-const AUTH_CACHE_TTL_MS = 60_000;
+const AUTH_CACHE_TTL_MS = 15_000;
 const AUTH_CACHE_MAX_ENTRIES = 1000;
 
 const ApiKeyRecordSchema = z.object({

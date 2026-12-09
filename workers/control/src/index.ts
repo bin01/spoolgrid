@@ -52,13 +52,25 @@ import {
 } from "./templates";
 
 import {
+  ChangePasswordSchema,
   LoginSchema,
   SignupSchema,
+  handleChangePassword,
   handleLogin,
   handleLogout,
   handleMe,
   handleSignup,
 } from "./users";
+import { SECURITY_HEADERS, clientIp, enforceRateLimit } from "./security";
+import {
+  CreateWebhookSchema,
+  UpdateWebhookSchema,
+  handleCreateWebhook,
+  handleDeleteWebhook,
+  handleListWebhooks,
+  handleTestWebhook,
+  handleUpdateWebhook,
+} from "./webhooks";
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -71,6 +83,7 @@ const CORS_HEADERS: Record<string, string> = {
 function withCors(response: Response, requestId: string): Response {
   const out = new Response(response.body, response);
   for (const [name, value] of Object.entries(CORS_HEADERS)) out.headers.set(name, value);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) out.headers.set(name, value);
   out.headers.set("X-Request-Id", requestId);
   return out;
 }
@@ -103,12 +116,17 @@ async function route(request: Request, env: ControlEnv): Promise<Response> {
 
   // --- Public routes: user auth, pairing claim, Stripe webhook & checkout preview.
   if (is("POST", "v1", "auth", "signup")) {
-    return json(await handleSignup(env, await readJson(request, SignupSchema)), 201);
+    const body = await readJson(request, SignupSchema);
+    await enforceRateLimit(env, "signup", clientIp(request), 10, 900);
+    return json(await handleSignup(env, body), 201);
   }
   if (is("POST", "v1", "auth", "login")) {
-    return json(await handleLogin(env, await readJson(request, LoginSchema)));
+    const body = await readJson(request, LoginSchema);
+    await enforceRateLimit(env, "login", `${clientIp(request)}:${body.email.toLowerCase()}`, 12, 300);
+    return json(await handleLogin(env, body));
   }
   if (is("POST", "v1", "pairing-codes", "claim")) {
+    await enforceRateLimit(env, "pair_claim", clientIp(request), 20, 300);
     return json(await handleClaimPairingCode(env, await readJson(request, ClaimPairingCodeSchema)));
   }
   if (is("POST", "v1", "billing", "webhook")) {
@@ -128,6 +146,27 @@ async function route(request: Request, env: ControlEnv): Promise<Response> {
   }
   if (is("POST", "v1", "auth", "logout")) {
     return json(await handleLogout(env, auth));
+  }
+  if (is("POST", "v1", "auth", "password")) {
+    return json(await handleChangePassword(env, auth, await readJson(request, ChangePasswordSchema)));
+  }
+
+  // --- Webhooks
+  if (s1 === "webhooks") {
+    requireScope(auth, "admin");
+    if (is("GET", "v1", "webhooks")) return json(await handleListWebhooks(env, auth));
+    if (is("POST", "v1", "webhooks")) {
+      return json(await handleCreateWebhook(env, auth, await readJson(request, CreateWebhookSchema)), 201);
+    }
+    if (is("PATCH", "v1", "webhooks", "*")) {
+      return json(await handleUpdateWebhook(env, auth, s2!, await readJson(request, UpdateWebhookSchema)));
+    }
+    if (is("DELETE", "v1", "webhooks", "*")) {
+      return json(await handleDeleteWebhook(env, auth, s2!));
+    }
+    if (is("POST", "v1", "webhooks", "*", "test")) {
+      return json(await handleTestWebhook(env, auth, s2!));
+    }
   }
 
   // --- Locations (warehouses)

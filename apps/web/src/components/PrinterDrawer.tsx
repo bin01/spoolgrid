@@ -48,6 +48,7 @@ export function PrinterDrawer({
   now,
   onClose,
   onInspectJob,
+  onPrintFile,
 }: {
   printer: PrinterRecord | null;
   jobs: JobRecord[];
@@ -56,6 +57,7 @@ export function PrinterDrawer({
   now: number;
   onClose: () => void;
   onInspectJob: (jobId: string) => void;
+  onPrintFile?: (printerId: string) => void;
 }) {
   // Telemetry ages tick every second; diagnose against a minute-granular clock so the checklist doesn't churn.
   const minute = Math.floor(now / 60_000);
@@ -102,6 +104,13 @@ export function PrinterDrawer({
             {isBackupPrinter(printer.name) && " · Backup"} · {printerRolesLabel(printer.roles)}
           </p>
         </>
+      }
+      footer={
+        onPrintFile && relayAvailable ? (
+          <Button variant="primary" onClick={() => onPrintFile(printer.printer_id)}>
+            Print a file to this printer
+          </Button>
+        ) : undefined
       }
     >
       <div className="space-y-7">
