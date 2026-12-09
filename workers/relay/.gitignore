@@ -1,0 +1,2 @@
+# `wrangler types` without a path writes here; the checked-in copy is src/worker-configuration.d.ts (`pnpm types`)
+/worker-configuration.d.ts

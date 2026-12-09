@@ -1,0 +1,29 @@
+export const SpoolGridErrorCode = {
+  UNAUTHORIZED: "UNAUTHORIZED",
+  FORBIDDEN: "FORBIDDEN",
+  INVALID_REQUEST: "INVALID_REQUEST",
+  IDEMPOTENCY_CONFLICT: "IDEMPOTENCY_CONFLICT",
+  LOCATION_NOT_FOUND: "LOCATION_NOT_FOUND",
+  PRINTER_NOT_FOUND: "PRINTER_NOT_FOUND",
+  NO_ONLINE_PRINTER_FOR_ROLE: "NO_ONLINE_PRINTER_FOR_ROLE",
+  AGENT_OFFLINE: "AGENT_OFFLINE",
+  BLOB_NOT_FOUND: "BLOB_NOT_FOUND",
+  BLOB_TOKEN_INVALID: "BLOB_TOKEN_INVALID",
+  TRANSCODE_FAILED: "TRANSCODE_FAILED",
+  JOB_NOT_FOUND: "JOB_NOT_FOUND",
+  INVALID_JOB_TRANSITION: "INVALID_JOB_TRANSITION",
+  RATE_LIMITED: "RATE_LIMITED",
+  INTERNAL_ERROR: "INTERNAL_ERROR",
+} as const;
+
+export type SpoolGridErrorCode =
+  (typeof SpoolGridErrorCode)[keyof typeof SpoolGridErrorCode];
+
+export interface ApiErrorBody {
+  error: {
+    code: SpoolGridErrorCode;
+    message: string;
+    details?: unknown;
+    request_id?: string;
+  };
+}

@@ -1,0 +1,26 @@
+{
+  "name": "spoolgrid",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.18.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:relay": "pnpm --filter @spoolgrid/relay dev",
+    "dev:web": "pnpm --filter @spoolgrid/web dev",
+    "dev:sim": "pnpm --filter @spoolgrid/simulator dev",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  }
+}
