@@ -27,6 +27,8 @@ export const SIM_HTTP = trimSlash(import.meta.env.VITE_SIM_URL ?? "http://127.0.
 export const API_KEY = resolveApiKey();
 
 export const LOCATION_ID = "loc_nj_3pl_01";
+/** What people on the floor call this warehouse. IDs stay inside inspectors and Developers. */
+export const LOCATION_NAME = "NJ Fulfillment Hub";
 export const LOCATION_HINT = "enam" as const;
 export const STATION_ID = "bench_04";
 

@@ -65,3 +65,13 @@ export interface SimStatus {
 export type RelayConnection = "connecting" | "live" | "polling" | "offline";
 
 export type Tone = "ok" | "warn" | "bad" | "info" | "neutral";
+
+/** Why a row is showing something the server hasn't confirmed yet. */
+export type OptimisticIntent = "sending" | "resuming" | "rerouting";
+
+/** A job as rendered: server truth plus whatever the operator just asked for. */
+export type JobView = JobRecord & {
+  optimistic?: OptimisticIntent;
+  /** Stable React key that survives the swap from a pending `opt_…` row to the real job. */
+  client_key?: string;
+};

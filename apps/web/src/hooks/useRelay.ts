@@ -2,8 +2,21 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { InspectorEventSchema, type JobRecord, type PrinterRecord, type ScaleReading } from "@spoolgrid/protocol";
 import { INSPECTOR_WS_URL } from "../config";
 import { normalizeSnapshot, relay, sim } from "../lib/api";
-import { sortJobs } from "../lib/format";
-import type { OperatorAlert, RelayConnection, SimStatus, Snapshot } from "../lib/types";
+import { printersFromSim, sortJobs } from "../lib/format";
+import {
+  applyOptimistic,
+  applyOptimisticOverlay,
+  commitOptimistic,
+  emptyOptimistic,
+  hasOptimistic,
+  reconcileOptimistic,
+  resolveJobId,
+  rollbackOptimistic,
+  type OptimisticChange,
+  type OptimisticState,
+  type OverlayBase,
+} from "../lib/optimistic";
+import type { JobView, OperatorAlert, RelayConnection, SimStatus, Snapshot } from "../lib/types";
 
 const MAX_JOBS = 200;
 const PROTOCOL_RANK: Record<PrinterRecord["capabilities"]["protocol"], number> = { zpl: 0, tspl: 1, raster_thermal: 2, escpos: 3, pdf_laser: 4 };
@@ -12,6 +25,7 @@ const POLL_FAST_MS = 3_000;
 const POLL_SLOW_MS = 8_000;
 const SIM_PROBE_FAST_MS = 2_000;
 const SIM_PROBE_SLOW_MS = 7_000;
+const OPTIMISTIC_TICK_MS = 1_000;
 
 interface State {
   wsOpen: boolean;
@@ -25,6 +39,8 @@ interface State {
   alerts: Map<string, OperatorAlert>;
   sim: SimStatus | null;
   simReachable: boolean | null;
+  /** What the operator just asked for and the server hasn't confirmed yet. */
+  optimistic: OptimisticState;
 }
 
 type Action =
@@ -35,7 +51,11 @@ type Action =
   | { type: "printer"; printer: PrinterRecord }
   | { type: "scale"; reading: ScaleReading }
   | { type: "alert"; alert: OperatorAlert }
-  | { type: "sim"; status: SimStatus | null };
+  | { type: "sim"; status: SimStatus | null }
+  | { type: "opt.apply"; change: OptimisticChange }
+  | { type: "opt.commit"; tx: string; jobs: JobRecord[] }
+  | { type: "opt.rollback"; tx: string }
+  | { type: "opt.tick" };
 
 const initialState: State = {
   wsOpen: false,
@@ -49,6 +69,7 @@ const initialState: State = {
   alerts: new Map(),
   sim: null,
   simReachable: null,
+  optimistic: emptyOptimistic(),
 };
 
 function newerReading(a: ScaleReading | null, b: ScaleReading | null): ScaleReading | null {
@@ -62,8 +83,34 @@ function trimJobs(jobs: Map<string, JobRecord>): Map<string, JobRecord> {
   return new Map(sortJobs(jobs.values()).slice(0, MAX_JOBS).map((j) => [j.job_id, j]));
 }
 
+const relayReachable = (state: State) => state.wsOpen || state.restOk === true;
+
+/** The fleet as the server sees it. Falls back to the simulator's own view when the relay is unreachable. */
+function fleetOf(state: State): { printers: PrinterRecord[]; source: FleetSource } {
+  if (state.printers.size > 0 || relayReachable(state) || !state.sim) {
+    return { printers: [...state.printers.values()].sort(byBench), source: state.printers.size > 0 ? "relay" : "none" };
+  }
+  return { printers: printersFromSim(state.sim), source: "simulator" };
+}
+
+const byBench = (a: PrinterRecord, b: PrinterRecord) =>
+  a.station_id.localeCompare(b.station_id) || PROTOCOL_RANK[a.capabilities.protocol] - PROTOCOL_RANK[b.capabilities.protocol] || a.name.localeCompare(b.name);
+
+/** Server truth, in the shape the optimistic layer overlays. */
+function baseOf(state: State): OverlayBase {
+  return { printers: fleetOf(state).printers, jobs: sortJobs(state.jobs.values()), scale: state.scale };
+}
+
+/** Every transition ends by dropping whatever the server has now confirmed or overtaken. */
 function reducer(state: State, action: Action): State {
   const now = Date.now();
+  const next = reduce(state, action, now);
+  if (!hasOptimistic(next.optimistic)) return next;
+  const optimistic = reconcileOptimistic(baseOf(next), next.optimistic, now);
+  return optimistic === next.optimistic ? next : { ...next, optimistic };
+}
+
+function reduce(state: State, action: Action, now: number): State {
   switch (action.type) {
     case "ws":
       return { ...state, wsOpen: action.open, wsEverOpened: state.wsEverOpened || action.open };
@@ -110,21 +157,55 @@ function reducer(state: State, action: Action): State {
         scale: newerReading(state.scale, status?.scale.last_reading ?? null),
       };
     }
+    case "opt.apply":
+      return { ...state, optimistic: applyOptimistic(state.optimistic, baseOf(state), action.change, now) };
+    case "opt.commit": {
+      // The real records and the end of the pending rows land in one render: no gap, no duplicate.
+      let jobs = state.jobs;
+      if (action.jobs.length > 0) {
+        jobs = new Map(state.jobs);
+        for (const job of action.jobs) jobs.set(job.job_id, job);
+        jobs = trimJobs(jobs);
+      }
+      return { ...state, jobs, lastEventMs: action.jobs.length > 0 ? now : state.lastEventMs, optimistic: commitOptimistic(state.optimistic, action.tx, action.jobs, now) };
+    }
+    case "opt.rollback":
+      return { ...state, optimistic: rollbackOptimistic(state.optimistic, action.tx) };
+    case "opt.tick":
+      return state;
   }
+}
+
+export type FleetSource = "relay" | "simulator" | "none";
+
+/** Paint a change on click, then settle it when the request finishes. */
+export interface OptimisticApi {
+  apply: (change: OptimisticChange) => void;
+  /** The request succeeded; `jobs` are the records its response returned. */
+  commit: (tx: string, jobs?: JobRecord[]) => void;
+  /** The request failed; remove everything this action painted. */
+  rollback: (tx: string) => void;
 }
 
 export interface RelayView {
   connection: RelayConnection;
   lastSyncMs: number | null;
   lastEventMs: number | null;
+  /** Server truth with the operator's unconfirmed changes overlaid. */
   printers: PrinterRecord[];
-  jobs: JobRecord[];
+  jobs: JobView[];
   scale: ScaleReading | null;
+  /** The scale reading is an optimistic "Weighing…" preview. */
+  weighing: boolean;
+  fleetSource: FleetSource;
   alerts: Map<string, OperatorAlert>;
   sim: SimStatus | null;
   simReachable: boolean;
-  /** Merge jobs returned from REST mutations (optimistic, before the WS echo arrives). */
+  /** Merge jobs returned from ad-hoc REST calls (the API tester), before the WebSocket echo arrives. */
   upsertJobs: (jobs: JobRecord[]) => void;
+  optimistic: OptimisticApi;
+  /** Follows a pending `opt_…` row to the real job it became. */
+  resolveJobId: (id: string | null) => string | null;
   refresh: () => Promise<void>;
   refreshSim: () => Promise<void>;
 }
@@ -134,6 +215,7 @@ export interface RelayView {
  *  - Inspector WebSocket with exponential-backoff reconnect + 25s keepalive pings
  *  - REST polling fallback (`GET /v1/locations/:id/status`) whenever the socket is down
  *  - Live probe of the local simulator control server (`/sim/status`)
+ *  - An optimistic overlay, so every click paints before the network answers
  */
 export function useRelay(): RelayView {
   const [state, dispatch] = useReducer(reducer, initialState);
@@ -290,6 +372,24 @@ export function useRelay(): RelayView {
 
   const upsertJobs = useCallback((jobs: JobRecord[]) => dispatch({ type: "job", jobs }), []);
 
+  // --- Optimistic overlay -----------------------------------------------------
+  const optimistic = useMemo<OptimisticApi>(
+    () => ({
+      apply: (change) => dispatch({ type: "opt.apply", change }),
+      commit: (tx, jobs = []) => dispatch({ type: "opt.commit", tx, jobs }),
+      rollback: (tx) => dispatch({ type: "opt.rollback", tx }),
+    }),
+    [],
+  );
+
+  // While something is unconfirmed, re-check once a second so a patch the server never confirms expires.
+  const unsettled = hasOptimistic(state.optimistic);
+  useEffect(() => {
+    if (!unsettled) return;
+    const id = setInterval(() => dispatch({ type: "opt.tick" }), OPTIMISTIC_TICK_MS);
+    return () => clearInterval(id);
+  }, [unsettled]);
+
   const connection: RelayConnection = state.wsOpen
     ? "live"
     : state.restOk
@@ -298,29 +398,30 @@ export function useRelay(): RelayView {
         ? "connecting"
         : "offline";
 
-  const printers = useMemo(
-    () =>
-      [...state.printers.values()].sort(
-        (a, b) =>
-          a.station_id.localeCompare(b.station_id) ||
-          PROTOCOL_RANK[a.capabilities.protocol] - PROTOCOL_RANK[b.capabilities.protocol] ||
-          a.name.localeCompare(b.name),
-      ),
-    [state.printers],
+  const fleet = useMemo(() => fleetOf(state), [state.printers, state.sim, state.wsOpen, state.restOk]);
+  const serverJobs = useMemo(() => sortJobs(state.jobs.values()), [state.jobs]);
+  const view = useMemo(
+    () => applyOptimisticOverlay({ printers: fleet.printers, jobs: serverJobs, scale: state.scale }, state.optimistic),
+    [fleet, serverJobs, state.scale, state.optimistic],
   );
-  const jobs = useMemo(() => sortJobs(state.jobs.values()), [state.jobs]);
+  const aliases = state.optimistic;
+  const resolve = useCallback((id: string | null) => resolveJobId(aliases, id), [aliases]);
 
   return {
     connection,
     lastSyncMs: state.lastSyncMs,
     lastEventMs: state.lastEventMs,
-    printers,
-    jobs,
-    scale: state.scale,
+    printers: view.printers,
+    jobs: view.jobs,
+    scale: view.scale,
+    weighing: view.weighing,
+    fleetSource: fleet.source,
     alerts: state.alerts,
     sim: state.sim,
     simReachable: state.simReachable === true,
     upsertJobs,
+    optimistic,
+    resolveJobId: resolve,
     refresh,
     refreshSim,
   };

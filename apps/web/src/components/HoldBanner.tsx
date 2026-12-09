@@ -1,190 +1,157 @@
-import { useState } from "react";
-import type { JobRecord, PrinterRecord } from "@spoolgrid/protocol";
-import { ArrowRightLeft, OctagonAlert, Stethoscope, Wrench, X } from "lucide-react";
+import type { PrinterRecord } from "@spoolgrid/protocol";
+import { ChevronDown } from "lucide-react";
 import type { OperatorActions } from "../hooks/useOperatorActions";
-import { describeFault, formatRelative, rerouteCandidates, roleLabel, shortId, stationLabel } from "../lib/format";
-import type { OperatorAlert } from "../lib/types";
-import { Button, Chip, Pill } from "./ui";
+import { countDocuments, formatRelative, holdSentence, printerDisplayName, rerouteCandidates, stationLabel, type RerouteCandidate } from "../lib/format";
+import type { JobView, OperatorAlert } from "../lib/types";
+import { MenuItem, Popover } from "./Popover";
+import { Button, buttonClass, cx } from "./ui";
 
+interface HoldGroup {
+  key: string;
+  printerId: string | undefined;
+  printerName: string | undefined;
+  stationId: string | undefined;
+  reason: string | undefined;
+  agentOffline: boolean;
+  jobs: JobView[];
+  /** Backup printers every paused job in the group could move to. */
+  candidates: RerouteCandidate[];
+  since: number;
+}
+
+/** One entry per printer that is holding prints, in plain English. */
+export function groupHeldJobs(heldJobs: JobView[], printers: PrinterRecord[], alerts: Map<string, OperatorAlert>): HoldGroup[] {
+  const groups = new Map<string, HoldGroup>();
+  for (const job of heldJobs) {
+    const alert = alerts.get(job.job_id);
+    const printer = printers.find((p) => p.printer_id === job.printer_id);
+    const agentOffline = job.status === "held_agent_offline";
+    const key = `${agentOffline ? "agent" : "printer"}:${job.printer_id ?? job.station_id ?? "unassigned"}`;
+    const since = alert?.timestamp_ms ?? job.latency.completed_at_ms ?? job.latency.dispatched_at_ms ?? job.latency.created_at_ms;
+    const candidates = rerouteCandidates(job, printers, alert);
+    const existing = groups.get(key);
+    if (existing) {
+      existing.jobs.push(job);
+      existing.since = Math.min(existing.since, since);
+      existing.candidates = existing.candidates.filter((c) => candidates.some((x) => x.printer_id === c.printer_id));
+      continue;
+    }
+    groups.set(key, {
+      key,
+      printerId: job.printer_id,
+      printerName: job.printer_name ?? printer?.name ?? alert?.printer_name,
+      stationId: job.station_id ?? printer?.station_id ?? alert?.station_id,
+      reason: agentOffline ? "agent_offline" : (job.fault_reason ?? alert?.fault_reason ?? (printer && printer.telemetry.status !== "online" ? printer.telemetry.status : undefined)),
+      agentOffline,
+      jobs: [job],
+      candidates,
+      since,
+    });
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Renders only while something is paused. Says what happened in one sentence and offers the
+ * operator's choices as verb + target buttons. Every choice lands on click.
+ */
 export function HoldBanner({
   heldJobs,
   printers,
   alerts,
   actions,
   now,
-  onInspect,
-  onDiagnose,
+  onInspectJob,
+  onInspectPrinter,
 }: {
-  heldJobs: JobRecord[];
+  heldJobs: JobView[];
   printers: PrinterRecord[];
   alerts: Map<string, OperatorAlert>;
   actions: OperatorActions;
   now: number;
-  onInspect: (jobId: string) => void;
-  /** Opens the Print Doctor for a printer. */
-  onDiagnose?: (printerId: string) => void;
+  onInspectJob: (jobId: string) => void;
+  onInspectPrinter: (printerId: string) => void;
 }) {
   if (heldJobs.length === 0) return null;
+  const groups = groupHeldJobs(heldJobs, printers, alerts);
 
   return (
-    <section className="overflow-hidden rounded-lg border border-bad/35 bg-[linear-gradient(180deg,#f0524b0d,transparent_70%)]" role="alert">
-      <header className="flex items-center justify-between gap-4 border-b border-bad/20 px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <OctagonAlert className="size-4 text-bad" />
-          <h2 className="text-[13px] font-semibold text-fg">
-            {heldJobs.length} job{heldJobs.length === 1 ? "" : "s"} held for operator
-          </h2>
-          <span className="text-xs text-fg-subtle">
-            Hold-and-notify policy · labels are never silently moved to another packer's bench
-          </span>
-        </div>
-      </header>
-      <ul className="divide-y divide-bad/15">
-        {heldJobs.map((job) => (
-          <HeldJobRow
-            key={job.job_id}
-            job={job}
-            alert={alerts.get(job.job_id)}
-            printers={printers}
-            actions={actions}
-            now={now}
-            onInspect={onInspect}
-            onDiagnose={onDiagnose}
-          />
-        ))}
-      </ul>
+    <section role="alert" aria-label="Paused prints" className="overflow-hidden rounded-lg border border-line bg-surface">
+      {groups.map((g) => {
+        const many = g.jobs.length > 1;
+        const printerId = g.printerId;
+        return (
+          <div key={g.key} className="relative border-line py-4 pl-6 pr-5 [&+&]:border-t">
+            <span aria-hidden className={cx("absolute inset-y-0 left-0 w-1", g.agentOffline ? "bg-warn" : "bg-bad")} />
+            <p className="text-base font-medium text-ink">{holdSentence({ printerName: g.printerName, stationId: g.stationId, reason: g.reason, jobs: g.jobs })}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {!g.agentOffline && printerId && (
+                <Button variant="primary" title="Use once the printer is fixed. Paused prints resume on this printer." onClick={() => actions.fixAndResume({ printer_id: printerId, name: g.printerName ?? printerId })}>
+                  Fix &amp; resume
+                </Button>
+              )}
+              {!g.agentOffline && <MoveButton group={g} onMove={(target) => void actions.moveToBench(g.jobs, target)} />}
+              {!g.agentOffline && printerId && (
+                <Button title="Open Print Doctor for this printer" onClick={() => onInspectPrinter(printerId)}>
+                  Diagnose
+                </Button>
+              )}
+              <Button variant="ghost" onClick={() => void actions.cancel(g.jobs)}>
+                {many ? `Cancel ${countDocuments(g.jobs)}` : "Cancel print"}
+              </Button>
+              <span className="ml-auto flex items-center gap-3 text-xs text-subtle">
+                <span className="num">Paused {formatRelative(g.since, now)}</span>
+                <button type="button" className="font-medium text-muted hover:text-ink" onClick={() => onInspectJob(g.jobs[0]!.job_id)}>
+                  Inspect →
+                </button>
+              </span>
+            </div>
+          </div>
+        );
+      })}
     </section>
   );
 }
 
-function HeldJobRow({
-  job,
-  alert,
-  printers,
-  actions,
-  now,
-  onInspect,
-  onDiagnose,
-}: {
-  job: JobRecord;
-  alert: OperatorAlert | undefined;
-  printers: PrinterRecord[];
-  actions: OperatorActions;
-  now: number;
-  onInspect: (jobId: string) => void;
-  onDiagnose?: (printerId: string) => void;
-}) {
-  const candidates = rerouteCandidates(job, printers, alert);
-  const [target, setTarget] = useState<string>("");
-  const [confirming, setConfirming] = useState(false);
-  const selected = candidates.find((c) => c.printer_id === target) ?? candidates[0];
-  const agentOffline = job.status === "held_agent_offline";
-  const reason = job.fault_reason ?? alert?.fault_reason ?? (agentOffline ? "agent_offline" : undefined);
-  const printer = printers.find((p) => p.printer_id === job.printer_id);
-  const station = job.station_id ?? printer?.station_id ?? alert?.station_id;
-  const heldSince = alert?.timestamp_ms ?? job.latency.completed_at_ms ?? job.latency.dispatched_at_ms ?? job.latency.created_at_ms;
-
+function MoveButton({ group, onMove }: { group: HoldGroup; onMove: (target: RerouteCandidate) => void }) {
+  const { candidates } = group;
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    const target = candidates[0]!;
+    return (
+      <Button title={`Print on ${printerDisplayName(target.name)} instead`} onClick={() => onMove(target)}>
+        Move to {stationLabel(target.station_id)}
+      </Button>
+    );
+  }
   return (
-    <li className="grid grid-cols-1 items-center gap-4 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_auto]">
-      <div className="flex min-w-0 items-start gap-4">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Pill tone="bad" dot pulse>
-              {agentOffline ? "AGENT OFFLINE" : (reason ?? "fault").toUpperCase()}
-            </Pill>
-            <span className="text-[13px] font-medium text-fg">{describeFault(reason)}</span>
-            <span className="text-fg-faint">·</span>
-            <span className="text-[13px] text-fg-muted">{roleLabel(job.role)}</span>
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-subtle">
-            <button type="button" className="font-mono text-fg-muted underline decoration-ink-500 underline-offset-2 hover:text-fg" onClick={() => onInspect(job.job_id)}>
-              {shortId(job.job_id, 14)}
-            </button>
-            <span>
-              {stationLabel(station)} · <span className="text-fg-muted">{job.printer_name ?? printer?.name ?? job.printer_id ?? "unassigned"}</span>
-            </span>
-            {job.metadata?.order_id && <Chip>order {job.metadata.order_id}</Chip>}
-            <span className="num">held {formatRelative(heldSince, now)}</span>
-          </div>
+    <Popover
+      label="Move to another bench"
+      role="menu"
+      align="start"
+      width={280}
+      trigger={(props) => (
+        <button type="button" {...props} className={buttonClass("secondary", "md")}>
+          Move to…
+          <ChevronDown className="size-4 text-subtle" aria-hidden />
+        </button>
+      )}
+    >
+      {(close) => (
+        <div className="p-1.5">
+          {candidates.map((c) => (
+            <MenuItem
+              key={c.printer_id}
+              title={`Move to ${stationLabel(c.station_id)}`}
+              description={printerDisplayName(c.name)}
+              onSelect={() => {
+                close();
+                onMove(c);
+              }}
+            />
+          ))}
         </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 lg:justify-end">
-        {onDiagnose && job.printer_id && (
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Stethoscope className="size-3.5" />}
-            title="Model-specific root cause and step-by-step fix for this printer"
-            onClick={() => onDiagnose(job.printer_id!)}
-          >
-            Run Print Doctor
-          </Button>
-        )}
-        <Button
-          variant="primary"
-          size="sm"
-          icon={<Wrench className="size-3.5" />}
-          disabled={agentOffline || !job.printer_id}
-          title={agentOffline ? "The bench agent is offline — the job auto-resumes when it reconnects" : "Clear the fault on the printer; held jobs re-dispatch automatically"}
-          onClick={() => actions.fixAndResume(job)}
-        >
-          Fix &amp; Auto-Resume
-        </Button>
-
-        <div className="flex items-center rounded-md ring-1 ring-inset ring-ink-600">
-          <select
-            aria-label="Backup printer"
-            className="h-7 max-w-[220px] cursor-pointer rounded-l-md bg-ink-800 pl-2 pr-1 text-xs text-fg outline-none disabled:cursor-not-allowed disabled:text-fg-faint"
-            value={selected?.printer_id ?? ""}
-            disabled={candidates.length === 0}
-            onChange={(e) => {
-              setTarget(e.target.value);
-              setConfirming(false);
-            }}
-          >
-            {candidates.length === 0 && <option value="">No online backup for {job.role}</option>}
-            {candidates.map((c) => (
-              <option key={c.printer_id} value={c.printer_id}>
-                {stationLabel(c.station_id)} · {c.name}
-              </option>
-            ))}
-          </select>
-          {confirming && selected ? (
-            <div className="flex items-center">
-              <Button
-                variant="warn"
-                size="sm"
-                className="rounded-none"
-                onClick={async () => {
-                  await actions.reroute(job, selected.printer_id, selected.name);
-                  setConfirming(false);
-                }}
-              >
-                Confirm · move parcel to {stationLabel(selected.station_id)}
-              </Button>
-              <Button variant="ghost" size="sm" className="rounded-l-none" aria-label="Cancel reroute" onClick={() => setConfirming(false)}>
-                <X className="size-3.5" />
-              </Button>
-            </div>
-          ) : (
-            <Button
-              variant="secondary"
-              size="sm"
-              className="rounded-l-none ring-0"
-              icon={<ArrowRightLeft className="size-3.5" />}
-              disabled={!selected}
-              onClick={() => setConfirming(true)}
-            >
-              Reroute to Backup Bench
-            </Button>
-          )}
-        </div>
-
-        <Button variant="danger" size="sm" onClick={() => actions.cancel(job)}>
-          Cancel Job
-        </Button>
-      </div>
-    </li>
+      )}
+    </Popover>
   );
 }

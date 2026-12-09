@@ -1,157 +1,218 @@
-import type { ScaleReading } from "@spoolgrid/protocol";
-import { CloudCog, Cpu, MapPin, PlugZap, Unplug } from "lucide-react";
+import type { PrinterRecord } from "@spoolgrid/protocol";
+import { FlaskConical, Plus } from "lucide-react";
 import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, RELAY_HTTP } from "../config";
 import type { ControlStatus } from "../hooks/useControlPlane";
-import { formatRelative } from "../lib/format";
-import type { RelayConnection, SimStatus } from "../lib/types";
-import { ScaleReadout } from "./ScaleReadout";
-import { Button, Dot, cx } from "./ui";
+import type { OperatorActions } from "../hooks/useOperatorActions";
+import { HEALTH_META, formatRelative, printerPlace } from "../lib/format";
+import type { RelayConnection, SimStatus, Tone } from "../lib/types";
+import { Popover } from "./Popover";
+import { Button, Dot, Status, buttonClass, cx } from "./ui";
 
-const CONNECTION_META: Record<RelayConnection, { label: string; tone: "ok" | "warn" | "bad" | "neutral"; hint: string }> = {
-  live: { label: "Live · WebSocket", tone: "ok", hint: "Streaming inspector events over WSS" },
-  polling: { label: "Polling · REST", tone: "warn", hint: "WebSocket down — falling back to REST status polling" },
-  connecting: { label: "Connecting…", tone: "neutral", hint: "Opening inspector WebSocket" },
-  offline: { label: "Relay offline", tone: "bad", hint: `Cannot reach ${RELAY_HTTP} — run pnpm dev:relay` },
+export type ViewId = "overview" | "labels" | "developers";
+
+const NAV: Array<{ id: ViewId; label: string }> = [
+  { id: "overview", label: "Overview" },
+  { id: "labels", label: "Labels" },
+  { id: "developers", label: "Developers" },
+];
+
+const CONNECTION: Record<RelayConnection, { pill: string; tone: Tone; detail: string }> = {
+  live: { pill: "Connected", tone: "ok", detail: "Live over WebSocket" },
+  polling: { pill: "Connected", tone: "warn", detail: "Polling every few seconds (WebSocket is down)" },
+  connecting: { pill: "Connecting…", tone: "neutral", detail: "Opening the connection" },
+  offline: { pill: "Offline", tone: "bad", detail: "Can't reach the relay" },
+};
+
+const CONTROL: Record<ControlStatus, { label: string; tone: Tone }> = {
+  online: { label: "Online (D1)", tone: "ok" },
+  checking: { label: "Checking…", tone: "neutral" },
+  offline: { label: "Not reachable (preview data)", tone: "neutral" },
 };
 
 export function Logo() {
   return (
-    <div className="flex items-center gap-2">
+    <a href="#overview" className="flex items-center gap-2 rounded-md" aria-label="SpoolGrid, go to Overview">
       <svg viewBox="0 0 20 20" className="size-5" aria-hidden>
         {[0, 1, 2].map((r) =>
           [0, 1, 2].map((c) => {
             const on = (r + c) % 2 === 0 || (r === 1 && c === 2);
             const accent = r === 2 && c === 2;
-            return (
-              <rect
-                key={`${r}${c}`}
-                x={1 + c * 6.3}
-                y={1 + r * 6.3}
-                width="5"
-                height="5"
-                rx="1"
-                className={accent ? "fill-ok" : on ? "fill-fg" : "fill-ink-500"}
-              />
-            );
+            return <rect key={`${r}${c}`} x={1 + c * 6.3} y={1 + r * 6.3} width="5" height="5" rx="1.2" className={accent ? "fill-brand" : on ? "fill-ink" : "fill-line-strong"} />;
           }),
         )}
       </svg>
-      <span className="text-[14px] font-semibold tracking-[-0.01em]">SpoolGrid</span>
+      <span className="text-base font-semibold tracking-[-0.01em] text-ink">SpoolGrid</span>
+    </a>
+  );
+}
+
+/**
+ * Three zones, nothing more: brand + navigation on the left; one status pill, the simulator
+ * (only when one is running) and the primary action on the right.
+ */
+export function TopBar({
+  view,
+  attention,
+  connection,
+  lastActivityMs,
+  now,
+  controlStatus,
+  sim,
+  simReachable,
+  printers,
+  actions,
+  onAddPrinter,
+}: {
+  view: ViewId;
+  /** A printer is faulted or a print is paused: show the dot on Overview. */
+  attention: boolean;
+  connection: RelayConnection;
+  lastActivityMs: number | null;
+  now: number;
+  controlStatus: ControlStatus;
+  sim: SimStatus | null;
+  simReachable: boolean;
+  printers: PrinterRecord[];
+  actions: OperatorActions;
+  onAddPrinter: () => void;
+}) {
+  const conn = CONNECTION[connection];
+  return (
+    <header className="sticky top-0 z-30 border-b border-line bg-surface">
+      <div className="mx-auto flex h-14 max-w-[1200px] items-center justify-between gap-6 px-8">
+        <div className="flex h-full items-center gap-8">
+          <Logo />
+          <nav aria-label="Primary" className="flex h-full items-stretch gap-1">
+            {NAV.map((item) => {
+              const active = item.id === view;
+              return (
+                <a
+                  key={item.id}
+                  href={`#${item.id}`}
+                  aria-current={active ? "page" : undefined}
+                  className={cx("relative flex items-center gap-1.5 rounded-md px-3 text-sm font-medium", active ? "text-ink" : "text-muted hover:text-ink")}
+                >
+                  {item.label}
+                  {item.id === "overview" && attention && (
+                    <span className="size-1.5 rounded-full bg-bad" role="img" aria-label="Needs attention" title="A printer needs attention or a print is paused" />
+                  )}
+                  {active && <span aria-hidden className="absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-brand" />}
+                </a>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Popover
+            label="System health"
+            width={340}
+            trigger={(props) => (
+              <button type="button" {...props} className={buttonClass("ghost", "md", "font-normal")} title="System health">
+                <Dot tone={conn.tone} />
+                {conn.pill}
+              </button>
+            )}
+          >
+            <div className="px-4 pb-3 pt-3.5">
+              <h2 className="text-sm font-semibold text-ink">System health</h2>
+              <dl className="mt-2 divide-y divide-line">
+                <HealthRow label="Relay" tone={conn.tone} value={conn.detail} mono={RELAY_HTTP} />
+                <HealthRow label="Control plane" tone={CONTROL[controlStatus].tone} value={CONTROL[controlStatus].label} mono={CONTROL_HTTP} />
+                {simReachable && sim && <HealthRow label="Bench agent" tone={sim.connection === "connected" ? "ok" : sim.connection === "suspended" ? "bad" : "warn"} value={AGENT_COPY[sim.connection]} mono={sim.agent_id} />}
+                <HealthRow label="Warehouse" mono={`${LOCATION_ID} · ${LOCATION_HINT}`} />
+                <HealthRow label="Last sync" value={<span className="num">{formatRelative(lastActivityMs, now)}</span>} />
+              </dl>
+            </div>
+          </Popover>
+
+          {simReachable && sim && (
+            <Popover
+              label="Simulator"
+              width={380}
+              trigger={(props) => (
+                <button type="button" {...props} className={buttonClass("ghost", "md", "font-normal")}>
+                  <FlaskConical className="size-4" aria-hidden />
+                  Simulator
+                </button>
+              )}
+            >
+              <SimulatorPanel sim={sim} printers={printers} actions={actions} />
+            </Popover>
+          )}
+
+          <Button variant="primary" icon={<Plus className="size-4" aria-hidden />} onClick={onAddPrinter} className="ml-1">
+            Add printer
+          </Button>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+const AGENT_COPY: Record<SimStatus["connection"], string> = {
+  connected: "Connected",
+  connecting: "Reconnecting…",
+  disconnected: "Disconnected",
+  suspended: "Network dropped (simulated)",
+};
+
+function HealthRow({ label, tone, value, mono }: { label: string; tone?: Tone; value?: React.ReactNode; mono?: string }) {
+  return (
+    <div className="flex items-start justify-between gap-4 py-2">
+      <dt className="shrink-0 text-sm text-muted">{label}</dt>
+      <dd className="min-w-0 text-right">
+        {value !== undefined && (tone ? <Status tone={tone}>{value}</Status> : <span className="text-sm text-ink">{value}</span>)}
+        {mono && <div className="truncate font-mono text-xs text-subtle">{mono}</div>}
+      </dd>
     </div>
   );
 }
 
-export function Header({
-  connection,
-  lastSyncMs,
-  now,
-  scale,
-  sim,
-  simReachable,
-  onDropParcel,
-  onDisconnectAgent,
-  onOpenSetup,
-  controlStatus,
-}: {
-  connection: RelayConnection;
-  lastSyncMs: number | null;
-  now: number;
-  scale: ScaleReading | null;
-  sim: SimStatus | null;
-  simReachable: boolean;
-  onDropParcel: () => Promise<unknown>;
-  onDisconnectAgent: () => Promise<unknown>;
-  /** Opens the white-label <PrinterSetup /> preview. */
-  onOpenSetup?: () => void;
-  /** Reachability of the Control Plane (`workers/control`). */
-  controlStatus?: ControlStatus;
-}) {
-  const conn = CONNECTION_META[connection];
-  const agentState = sim?.connection;
-
+/** Every demo / chaos control lives here, one click from the bar and nowhere on the packing floor. */
+function SimulatorPanel({ sim, printers, actions }: { sim: SimStatus; printers: PrinterRecord[]; actions: OperatorActions }) {
+  const simulated = printers.filter((p) => sim.printers.some((s) => s.printer_id === p.printer_id));
   return (
-    <header className="sticky top-0 z-30 border-b border-ink-700 bg-ink-950/85 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-x-6 gap-y-3 px-6 py-3">
-        <div className="flex items-center gap-3.5">
-          <Logo />
-          <div className="h-5 w-px bg-ink-700" />
-          <div className="flex items-center gap-1.5 text-[12px] text-fg-muted">
-            <MapPin className="size-3.5 text-fg-subtle" />
-            <span className="font-mono text-fg">{LOCATION_ID}</span>
-            <span className="text-fg-faint">·</span>
-            <span className="font-mono">{LOCATION_HINT}</span>
-          </div>
-
-          <div
-            className="flex items-center gap-2 rounded-md border border-ink-700 bg-ink-900 px-2 py-1"
-            title={`${conn.hint}${lastSyncMs ? ` · last REST sync ${formatRelative(lastSyncMs, now)}` : ""}`}
-          >
-            <Dot tone={conn.tone} pulse={connection === "live"} />
-            <span className="text-[12px] font-medium text-fg">{conn.label}</span>
-          </div>
-
-          <div
-            className={cx("flex items-center gap-2 rounded-md border px-2 py-1", simReachable ? "border-ink-700 bg-ink-900" : "border-dashed border-ink-700")}
-            title={simReachable ? `Simulator agent ${sim?.agent_id} → ${sim?.relay_url}` : "Simulator control server not detected on :8789"}
-          >
-            <Cpu className={cx("size-3.5", simReachable ? "text-fg-muted" : "text-fg-faint")} />
-            <span className={cx("text-[12px]", simReachable ? "text-fg" : "text-fg-subtle")}>
-              {simReachable ? "Sim" : "No simulator"}
-            </span>
-            {simReachable && agentState && (
-              <span
-                className={cx(
-                  "text-[11px] font-mono",
-                  agentState === "connected" ? "text-ok" : agentState === "suspended" ? "text-bad" : "text-warn",
-                )}
-              >
-                {agentState}
-              </span>
-            )}
-            {simReachable && (
-              <Button
-                size="xs"
-                variant="ghost"
-                className="-my-0.5 -mr-1"
-                icon={<Unplug className="size-3" />}
-                title="Pull the agent's network cable for 6 seconds"
-                disabled={agentState === "suspended"}
-                onClick={onDisconnectAgent}
-              >
-                Drop link
-              </Button>
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3">
-          {controlStatus && (
-            <div
-              className={cx("hidden items-center gap-1.5 rounded-md border px-2 py-1 md:flex", controlStatus === "online" ? "border-ink-700 bg-ink-900" : "border-dashed border-ink-700")}
-              title={
-                controlStatus === "online"
-                  ? `Control Plane live at ${CONTROL_HTTP}: orgs, keys, pairing, templates`
-                  : controlStatus === "checking"
-                    ? `Probing ${CONTROL_HTTP}/health`
-                    : `Control Plane not reachable at ${CONTROL_HTTP}; Studio and Tenants run as a local preview`
-              }
-            >
-              <CloudCog className={cx("size-3.5", controlStatus === "online" ? "text-fg-muted" : "text-fg-faint")} />
-              <span className={cx("text-[12px]", controlStatus === "online" ? "text-fg" : "text-fg-subtle")}>
-                {controlStatus === "online" ? "Control" : controlStatus === "checking" ? "Control…" : "Control offline"}
-              </span>
-              {controlStatus === "online" && <Dot tone="ok" />}
-            </div>
-          )}
-          <ScaleReadout reading={scale} now={now} simReachable={simReachable} onDropParcel={onDropParcel} />
-          {onOpenSetup && (
-            <Button size="sm" variant="secondary" icon={<PlugZap className="size-3.5" />} onClick={onOpenSetup} title="Preview the embeddable pairing flow for SaaS integrators">
-              Connect Printer
-              <span className="hidden text-fg-subtle 2xl:inline">/ White-Label Setup</span>
-            </Button>
-          )}
+    <div>
+      <div className="px-4 pb-3 pt-3.5">
+        <h2 className="text-sm font-semibold text-ink">Simulator</h2>
+        <p className="mt-0.5 text-xs text-muted">Demo controls for the local simulator. Nothing here touches real hardware.</p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => actions.dropParcel()}>
+            Drop parcel on scale
+          </Button>
+          <Button size="sm" disabled={sim.connection === "suspended"} onClick={() => actions.disconnectAgent(6000)}>
+            Drop agent network 6s
+          </Button>
         </div>
       </div>
-    </header>
+      <ul className="divide-y divide-line border-t border-line">
+        {simulated.map((p) => {
+          const status = p.telemetry.status;
+          const health = HEALTH_META[status];
+          return (
+            <li key={p.printer_id} className="px-4 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <span className="truncate text-sm font-medium text-ink">{printerPlace(p.name, p.station_id)}</span>
+                <Status tone={health.tone} className="shrink-0 text-xs">
+                  {health.label}
+                </Status>
+              </div>
+              <div className="mt-2 flex gap-1.5">
+                <Button size="sm" disabled={status === "cover_open"} onClick={() => actions.simulateFault(p, "cover_open")} aria-label={`Open lid on ${printerPlace(p.name, p.station_id)}`}>
+                  Open lid
+                </Button>
+                <Button size="sm" disabled={status === "paper_out"} onClick={() => actions.simulateFault(p, "paper_out")} aria-label={`Run ${printerPlace(p.name, p.station_id)} out of paper`}>
+                  Paper out
+                </Button>
+                <Button size="sm" variant="ghost" disabled={status === "online"} onClick={() => actions.simulateFault(p, "online")} aria-label={`Restore ${printerPlace(p.name, p.station_id)}`}>
+                  Restore
+                </Button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }

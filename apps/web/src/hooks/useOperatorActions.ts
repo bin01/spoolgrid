@@ -1,155 +1,349 @@
-import { useMemo } from "react";
-import type { JobRecord, PrinterRecord, SafeRpcAction } from "@spoolgrid/protocol";
-import { useToast } from "../components/Toaster";
-import { describeError, newIdempotencyKey, relay, sim } from "../lib/api";
-import { describeFault, roleLabel, shortId } from "../lib/format";
+import { useMemo, useRef } from "react";
+import type { JobRecord, PrinterRecord, PrinterTelemetry, SafeRpcAction, ScaleReading } from "@spoolgrid/protocol";
+import { useToast, type ToastAction, type ToastHandle } from "../components/Toaster";
+import { LOCATION_ID, STATION_ID } from "../config";
+import { explainError, newIdempotencyKey, relay, sim } from "../lib/api";
+import { countDocuments, documentName, isHeld, printerDisplayName, printerPlace, stationLabel, type RerouteCandidate } from "../lib/format";
 import { recallJob, rememberBundle, rememberJob } from "../lib/jobCache";
+import { createOptimisticJob, newOptimisticId } from "../lib/optimistic";
 import { demoBundleRequest, liveZplJobRequest, rolloReturnRequest } from "../lib/samples";
 import type { PrintJobInput, SimFault } from "../lib/types";
 import type { RelayView } from "./useRelay";
 
-const RPC_LABEL: Record<SafeRpcAction, string> = {
-  calibrate_zpl_media: "Media calibration (~JC)",
-  resume_printer: "Resume",
-  refresh_telemetry: "Telemetry refresh",
-  cancel_job: "Cancel on device",
+const RPC_DONE: Record<SafeRpcAction, string> = {
+  calibrate_zpl_media: "Media calibrated",
+  resume_printer: "Printer resumed",
+  refresh_telemetry: "Status refreshed",
+  cancel_job: "Cancelled on the printer",
 };
 
-const FAULT_LABEL: Record<SimFault, string> = {
-  online: "Restored online",
-  cover_open: "Printhead lid opened",
-  paper_out: "Label roll emptied",
-  paused: "Printer paused",
+const RPC_FAILED: Record<SafeRpcAction, string> = {
+  calibrate_zpl_media: "Couldn't calibrate media",
+  resume_printer: "Couldn't resume the printer",
+  refresh_telemetry: "Couldn't refresh status",
+  cancel_job: "Couldn't cancel on the printer",
 };
+
+const READY: Partial<PrinterTelemetry> = { status: "online", cover_open: false, paper_out: false, ribbon_out: false, paused: false, head_overheat: false };
+
+function telemetryFor(fault: SimFault): Partial<PrinterTelemetry> {
+  return fault === "online" ? READY : { ...READY, status: fault, cover_open: fault === "cover_open", paper_out: fault === "paper_out", paused: fault === "paused" };
+}
+
+interface PrintCopy {
+  sending: string;
+  sent: string;
+  paused: string;
+  failed: string;
+  /** Label for the toast's inspect action. */
+  inspect?: string;
+}
+
+const BUNDLE_COPY: PrintCopy = { sending: "Sending order bundle…", sent: "Order bundle sent", paused: "Order bundle is paused", failed: "Order bundle wasn't sent" };
+const RETURN_COPY: PrintCopy = { sending: "Sending return label…", sent: "Return label sent", paused: "Return label is paused", failed: "Return label wasn't sent" };
+const LABEL_COPY: PrintCopy = { sending: "Sending label…", sent: "Label sent", paused: "Label is paused", failed: "Label wasn't sent", inspect: "Inspect job →" };
+const REPRINT_COPY: PrintCopy = { sending: "Sending reprint…", sent: "Reprint sent", paused: "Reprint is paused", failed: "Reprint wasn't sent" };
+
+const sentenceCase = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+type PrinterRef = Pick<PrinterRecord, "printer_id" | "name">;
 
 export type OperatorActions = ReturnType<typeof useOperatorActions>;
 
 /**
- * Every operator / chaos / dispatch action, with toast feedback and optimistic
- * job upserts. Each action re-throws so <Button> can stop its spinner.
+ * Every operator, dispatch and simulator action.
+ *
+ * Each one paints its result on click through the optimistic layer, then either commits it
+ * (the server agreed) or rolls it back with a toast that says what happened and what state
+ * things are in now. Nothing here makes the operator wait on a spinner to see their click land.
  */
-export function useOperatorActions(view: Pick<RelayView, "upsertJobs" | "refresh" | "refreshSim" | "simReachable" | "sim">) {
+export function useOperatorActions(view: RelayView, onInspectJob: (jobId: string) => void) {
   const toast = useToast();
-  const { upsertJobs, refresh, refreshSim, simReachable, sim: simStatus } = view;
+  const { optimistic, refresh, refreshSim } = view;
+
+  // Read the latest fleet inside handlers without rebuilding the actions object on every telemetry tick.
+  const live = useRef(view);
+  live.current = view;
+  const inspectRef = useRef(onInspectJob);
+  inspectRef.current = onInspectJob;
 
   return useMemo(() => {
-    const guard = async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const inspect = (jobId: string | undefined, label = "Inspect →"): ToastAction | undefined => (jobId ? { label, onClick: () => inspectRef.current(jobId) } : undefined);
+
+    const simOwns = (printerId: string) => live.current.simReachable && !!live.current.sim?.printers.some((p) => p.printer_id === printerId);
+
+    /** Best guess at where the relay will route a document, so the pending row can name its printer. */
+    const likelyPrinter = (role: string, stationId: string | undefined, printerId: string | undefined): PrinterRecord | undefined => {
+      const fleet = live.current.printers;
+      if (printerId) return fleet.find((p) => p.printer_id === printerId);
+      const candidates = fleet.filter((p) => p.roles.includes(role) && (!stationId || p.station_id === stationId));
+      return candidates.find((p) => p.telemetry.status === "online") ?? candidates[0];
+    };
+
+    const heldOn = (printerId: string) => live.current.jobs.filter((j) => isHeld(j.status) && j.printer_id === printerId);
+
+    /**
+     * A dispatch toast appears on click with a working `Inspect →` (it opens the pending row, which
+     * then becomes the real job), and is rewritten in place once the print service answers.
+     */
+    const settleToast = (handle: ToastHandle, jobs: JobRecord[], copy: PrintCopy, where: string) => {
+      const held = jobs.find((j) => isHeld(j.status));
+      if (held) handle.update("info", copy.paused, "The printer needs attention before it can print.", inspect(held.job_id, copy.inspect));
+      else handle.update("success", copy.sent, where, inspect(jobs[0]?.job_id, copy.inspect));
+    };
+
+    const submitJob = async (request: PrintJobInput, copy: PrintCopy, idempotencyKey = newIdempotencyKey("job")) => {
+      const tx = newOptimisticId();
+      const req: PrintJobInput = { ...request, metadata: { ...request.metadata, client_ref: idempotencyKey } };
+      const printer = likelyPrinter(req.role, req.station_id, req.printer_id);
+      const pending = createOptimisticJob({ tx, idempotencyKey, role: req.role, locationId: req.location_id, stationId: req.station_id, printer, copies: req.copies, metadata: req.metadata, now: Date.now() });
+      optimistic.apply({ tx, pendingJobs: [pending] });
+      const where = (name?: string, station?: string) => `${documentName(req.role)} → ${printerPlace(name ?? printer?.name, station ?? printer?.station_id ?? req.station_id)}`;
+      const handle = toast.info(copy.sending, where(), inspect(pending.tempId, copy.inspect));
       try {
-        return await fn();
+        const { jobs } = await relay.createJob(req, idempotencyKey);
+        for (const job of jobs) rememberJob(job.job_id, req);
+        optimistic.commit(tx, jobs);
+        settleToast(handle, jobs, copy, where(jobs[0]?.printer_name, jobs[0]?.station_id));
+        if (jobs.length === 0) void refresh();
       } catch (err) {
-        toast.error(label, describeError(err));
-        throw err;
+        optimistic.rollback(tx);
+        handle.dismiss();
+        toast.error(copy.failed, `${explainError(err)} Nothing was printed.`);
       }
     };
 
-    const simOwns = (printerId: string | undefined) =>
-      !!printerId && simReachable && !!simStatus?.printers.some((p) => p.printer_id === printerId);
+    const sendOrderBundle = async () => {
+      const tx = newOptimisticId();
+      const idempotencyKey = newIdempotencyKey("bundle");
+      const base = demoBundleRequest(`-${Math.floor(Math.random() * 900 + 100)}`);
+      const request = { ...base, metadata: { ...base.metadata, client_ref: idempotencyKey } };
+      const now = Date.now();
+      const pending = request.documents.map((doc) =>
+        createOptimisticJob({
+          tx,
+          idempotencyKey,
+          role: doc.role,
+          locationId: request.location_id,
+          stationId: request.station_id,
+          printer: likelyPrinter(doc.role, request.station_id, doc.printer_id),
+          bundleId: tx,
+          copies: doc.copies,
+          metadata: request.metadata,
+          now,
+        }),
+      );
+      optimistic.apply({ tx, pendingJobs: pending });
+      const where = `Shipping label + packing slip → ${stationLabel(request.station_id)}`;
+      const isLabel = (role: string) => role === "shipping_label_4x6";
+      const handle = toast.info(BUNDLE_COPY.sending, where, inspect((pending.find((p) => isLabel(p.record.role)) ?? pending[0])?.tempId));
+      try {
+        const { jobs } = await relay.createBundle(request, idempotencyKey);
+        rememberBundle(jobs, request);
+        optimistic.commit(tx, jobs);
+        const label = jobs.find((j) => isLabel(j.role)) ?? jobs[0];
+        settleToast(handle, label ? [label, ...jobs.filter((j) => j !== label)] : [], BUNDLE_COPY, where);
+        if (jobs.length === 0) void refresh();
+      } catch (err) {
+        optimistic.rollback(tx);
+        handle.dismiss();
+        toast.error(BUNDLE_COPY.failed, `${explainError(err)} Nothing was printed.`);
+      }
+    };
 
-    const submitJob = async (request: PrintJobInput, label: string, idempotencyKey?: string) => {
-      const { jobs, idempotencyKey: key } = await relay.createJob(request, idempotencyKey);
-      for (const job of jobs) rememberJob(job.job_id, request);
-      upsertJobs(jobs);
-      const job = jobs[0];
-      toast.success(label, job ? `${job.job_id} · ${job.status}${job.transcode.operations.length ? ` · ${job.transcode.operations.join(", ")}` : ""}` : `Idempotency-Key ${key}`);
-      if (jobs.length === 0) void refresh();
-      return jobs;
+    const resume = async (printer: PrinterRef) => {
+      const tx = newOptimisticId();
+      const name = printerDisplayName(printer.name);
+      const held = heldOn(printer.printer_id);
+      optimistic.apply({
+        tx,
+        printerPatches: [{ printerId: printer.printer_id, patch: READY }],
+        jobPatches: held.map((j) => ({ jobId: j.job_id, patch: { status: "dispatched_to_agent", fault_reason: undefined }, intent: "resuming" })),
+      });
+      try {
+        if (simOwns(printer.printer_id)) {
+          await sim.fault(printer.printer_id, "online");
+          // Zebras stay paused after a lid or media fault until told to resume. Send it, but don't block on it.
+          relay.rpc(printer.printer_id, "resume_printer").catch(() => undefined);
+          void refreshSim();
+        } else {
+          await relay.rpc(printer.printer_id, "resume_printer");
+        }
+        optimistic.commit(tx);
+        toast.success(`${name} is ready`, held.length > 0 ? `${sentenceCase(countDocuments(held))} resuming.` : undefined, inspect(held[0]?.job_id));
+      } catch (err) {
+        optimistic.rollback(tx);
+        toast.error(`Couldn't resume ${name}`, `${explainError(err)}${held.length > 0 ? ` ${sentenceCase(countDocuments(held))} still paused.` : ""}`);
+      }
+    };
+
+    /** One job, one transaction, so a partial failure only rolls back the rows that failed. */
+    const settleEach = async (jobs: JobRecord[], paint: (job: JobRecord) => Partial<JobRecord>, intent: "rerouting" | undefined, send: (job: JobRecord) => Promise<{ jobs: JobRecord[] }>) => {
+      const txs = jobs.map(() => newOptimisticId());
+      jobs.forEach((job, i) => optimistic.apply({ tx: txs[i]!, jobPatches: [{ jobId: job.job_id, patch: paint(job), intent }] }));
+      const done: JobRecord[] = [];
+      let failure: unknown;
+      await Promise.all(
+        jobs.map(async (job, i) => {
+          try {
+            const res = await send(job);
+            optimistic.commit(txs[i]!, res.jobs);
+            done.push(job);
+          } catch (err) {
+            optimistic.rollback(txs[i]!);
+            failure = err;
+          }
+        }),
+      );
+      if (done.length > 0 && done.length < jobs.length) void refresh();
+      return { done, failed: jobs.filter((j) => !done.includes(j)), failure };
     };
 
     return {
-      rpc: (printer: PrinterRecord, action: SafeRpcAction) =>
-        guard(`${RPC_LABEL[action]} failed`, async () => {
+      /** Order Bundle: shipping label + packing slip for one order, together or not at all. */
+      sendOrderBundle: () => void sendOrderBundle(),
+
+      /** Return label: ZPL converted for a printer that can't read ZPL. */
+      sendReturnLabel: () => void submitJob(rolloReturnRequest(), RETURN_COPY),
+
+      /** Label Studio / ZPL validator: print this ZPL on the Bench 4 Zebra. */
+      printLabel: (zpl: string, sourceDpi: 203 | 300, source?: string, metadata?: Record<string, string>) =>
+        void submitJob(liveZplJobRequest(zpl, sourceDpi, source, metadata), LABEL_COPY),
+
+      /** The operator closed the lid / loaded paper: mark the printer ready and resume everything it was holding. */
+      fixAndResume: (printer: PrinterRef) => void resume(printer),
+
+      /** Operator-approved move of paused jobs to another bench. */
+      moveToBench: async (jobs: JobRecord[], target: RerouteCandidate) => {
+        const bench = stationLabel(target.station_id);
+        const { done, failed, failure } = await settleEach(
+          jobs,
+          () => ({ status: "dispatched_to_agent", printer_id: target.printer_id, printer_name: target.name, station_id: target.station_id, fault_reason: undefined }),
+          "rerouting",
+          (job) => relay.reroute(job.job_id, target.printer_id),
+        );
+        if (done.length > 0) toast.success(`Moved to ${bench}`, `${sentenceCase(countDocuments(done))} printing on ${printerDisplayName(target.name)}.`, inspect(done[0]!.job_id));
+        if (failed.length > 0) toast.error(`Couldn't move to ${bench}`, `${explainError(failure)} ${sentenceCase(countDocuments(failed))} still paused.`, inspect(failed[0]!.job_id, "Inspect →"));
+      },
+
+      cancel: async (jobs: JobRecord[]) => {
+        const { done, failed, failure } = await settleEach(jobs, () => ({ status: "cancelled" }), undefined, (job) => relay.cancel(job.job_id));
+        if (done.length > 0) toast.success(`Cancelled ${countDocuments(done)}`, "Nothing will print for this request.", inspect(done[0]!.job_id));
+        if (failed.length > 0) toast.error("Couldn't cancel", `${explainError(failure)} ${sentenceCase(countDocuments(failed))} still paused.`, inspect(failed[0]!.job_id));
+      },
+
+      /** Prints the same document again under a fresh, traceable idempotency key. */
+      reprint: (job: JobRecord) => {
+        const copy = REPRINT_COPY;
+        const original = recallJob(job.job_id);
+        if (original) {
+          void submitJob({ ...original, metadata: { ...original.metadata, reprint_of: job.job_id } }, copy, newIdempotencyKey(`reprint_${job.job_id}`));
+          return;
+        }
+        // This browser didn't submit the original: ask the relay to re-dispatch what it retained.
+        void (async () => {
+          const tx = newOptimisticId();
+          const printer = job.printer_id ? { printer_id: job.printer_id, name: job.printer_name ?? job.printer_id, station_id: job.station_id ?? STATION_ID } : undefined;
+          const pending = createOptimisticJob({
+            tx,
+            idempotencyKey: newIdempotencyKey("reprint"),
+            role: job.role,
+            locationId: job.location_id || LOCATION_ID,
+            stationId: job.station_id,
+            printer,
+            copies: job.copies,
+            metadata: { ...job.metadata, reprint_of: job.job_id },
+            reprintOf: job.job_id,
+            ignoreJobIds: live.current.jobs.filter((j) => j.metadata?.reprint_of === job.job_id).map((j) => j.job_id),
+            now: Date.now(),
+          });
+          optimistic.apply({ tx, pendingJobs: [pending] });
+          const where = `${documentName(job.role)} → ${printerPlace(job.printer_name, job.station_id)}`;
+          const handle = toast.info(copy.sending, where, inspect(pending.tempId));
+          try {
+            const { jobs } = await relay.reprint(job.job_id);
+            optimistic.commit(tx, jobs);
+            settleToast(handle, jobs, copy, where);
+            if (jobs.length === 0) void refresh();
+          } catch (err) {
+            optimistic.rollback(tx);
+            handle.dismiss();
+            toast.error(copy.failed, `${explainError(err)} Nothing was printed.`);
+          }
+        })();
+      },
+
+      /** Safe, human-approved printer command. Not optimistic: there is nothing to show until the printer answers. */
+      rpc: async (printer: PrinterRef, action: Exclude<SafeRpcAction, "resume_printer">) => {
+        try {
           const res = await relay.rpc(printer.printer_id, action);
           const body = res.body as { message?: unknown; result?: { message?: unknown } } | null;
           const msg = typeof body?.message === "string" ? body.message : typeof body?.result?.message === "string" ? body.result.message : undefined;
-          toast.success(`${RPC_LABEL[action]} → ${printer.name}`, msg ?? `rpc accepted in ${res.ms} ms`);
-        }),
+          toast.success(`${RPC_DONE[action]} · ${printerDisplayName(printer.name)}`, msg ?? `The printer answered in ${res.ms} ms.`);
+        } catch (err) {
+          toast.error(RPC_FAILED[action], explainError(err));
+        }
+      },
 
-      chaos: (printer: Pick<PrinterRecord, "printer_id" | "name">, fault: SimFault) =>
-        guard("Fault injection failed", async () => {
-          await sim.fault(printer.printer_id, fault);
-          (fault === "online" ? toast.success : toast.info)(`${FAULT_LABEL[fault]} · ${printer.name}`, fault === "online" ? "~HS reports online — held jobs auto-resume" : `~HS now reports ${fault}`);
-          void refreshSim();
-        }),
+      // ---- Simulator (demo) controls -------------------------------------------------
 
-      dropParcel: (grams?: number) =>
-        guard("Scale simulation failed", async () => {
-          await sim.parcel(grams);
-          void refreshSim();
-        }),
+      simulateFault: (printer: PrinterRef, fault: SimFault) => {
+        void (async () => {
+          const tx = newOptimisticId();
+          optimistic.apply({
+            tx,
+            printerPatches: [{ printerId: printer.printer_id, patch: telemetryFor(fault) }],
+            jobPatches: fault === "online" ? heldOn(printer.printer_id).map((j) => ({ jobId: j.job_id, patch: { status: "dispatched_to_agent", fault_reason: undefined }, intent: "resuming" as const })) : [],
+          });
+          try {
+            await sim.fault(printer.printer_id, fault);
+            optimistic.commit(tx);
+            void refreshSim();
+          } catch (err) {
+            optimistic.rollback(tx);
+            toast.error(`Couldn't change ${printerDisplayName(printer.name)}`, explainError(err));
+          }
+        })();
+      },
 
-      disconnectAgent: (ms = 6000) =>
-        guard("Disconnect simulation failed", async () => {
+      dropParcel: (grams?: number) => {
+        void (async () => {
+          const tx = newOptimisticId();
+          const last = live.current.scale;
+          const settling: ScaleReading = {
+            scale_id: last?.scale_id ?? "scale_pending",
+            agent_id: last?.agent_id ?? "agent_pending",
+            location_id: last?.location_id ?? LOCATION_ID,
+            station_id: last?.station_id ?? STATION_ID,
+            model: last?.model ?? "Scale",
+            weight_grams: last?.weight_grams ?? 0,
+            weight_oz: last?.weight_oz ?? 0,
+            weight_lb: last?.weight_lb ?? 0,
+            unit_native: last?.unit_native ?? "g",
+            stable: false,
+            timestamp_ms: Date.now(),
+          };
+          optimistic.apply({ tx, scale: settling });
+          try {
+            await sim.parcel(grams);
+            optimistic.commit(tx);
+            void refreshSim();
+          } catch (err) {
+            optimistic.rollback(tx);
+            toast.error("Couldn't drop a parcel on the scale", explainError(err));
+          }
+        })();
+      },
+
+      disconnectAgent: async (ms = 6000) => {
+        try {
           await sim.disconnect(ms);
-          toast.info("Agent network dropped", `Bench agent offline for ${ms / 1000}s — watch jobs hold, then recover`);
+          toast.info(`Bench network dropped for ${ms / 1000}s`, "New prints pause, then resume on their own when it reconnects.");
           void refreshSim();
-        }),
-
-      /** Operator cleared the jam / closed the lid → printer reports online → relay auto-resumes held jobs. */
-      fixAndResume: (job: JobRecord) =>
-        guard("Fix & resume failed", async () => {
-          const printerId = job.printer_id;
-          if (!printerId) throw new Error("Job has no assigned printer");
-          if (simOwns(printerId)) {
-            await sim.fault(printerId, "online");
-            // Zebras stay paused after a lid/media fault until ~PS; send it, but don't block on it.
-            relay.rpc(printerId, "resume_printer").catch(() => undefined);
-          } else {
-            await relay.rpc(printerId, "resume_printer");
-          }
-          toast.success(`Resuming ${shortId(job.job_id)}`, `${job.printer_name ?? printerId} back online — job will re-dispatch automatically`);
-          void refreshSim();
-        }),
-
-      reroute: (job: JobRecord, targetPrinterId: string, targetName?: string) =>
-        guard("Reroute failed", async () => {
-          const { jobs } = await relay.reroute(job.job_id, targetPrinterId);
-          upsertJobs(jobs);
-          toast.success(`Rerouted ${shortId(job.job_id)}`, `Operator-approved → ${targetName ?? targetPrinterId}`);
-          if (jobs.length === 0) void refresh();
-        }),
-
-      cancel: (job: JobRecord) =>
-        guard("Cancel failed", async () => {
-          const { jobs } = await relay.cancel(job.job_id);
-          upsertJobs(jobs);
-          toast.success(`Cancelled ${shortId(job.job_id)}`, `${roleLabel(job.role)}${job.fault_reason ? ` · was ${describeFault(job.fault_reason)}` : ""}`);
-          if (jobs.length === 0) void refresh();
-        }),
-
-      /** Re-submits the exact original request under a fresh, traceable idempotency key. */
-      reprint: (job: JobRecord) =>
-        guard("Reprint failed", async () => {
-          const original = recallJob(job.job_id);
-          if (original) {
-            await submitJob(
-              { ...original, metadata: { ...original.metadata, reprint_of: job.job_id } },
-              `Reprint queued for ${shortId(job.job_id)}`,
-              newIdempotencyKey(`reprint_${job.job_id}`),
-            );
-            return;
-          }
-          const { jobs } = await relay.reprint(job.job_id);
-          upsertJobs(jobs);
-          toast.success(`Reprint queued for ${shortId(job.job_id)}`, "Relay re-dispatched the retained payload");
-        }),
-
-      dispatchBundle: () =>
-        guard("Bundle failed", async () => {
-          const request = demoBundleRequest(`-${Math.floor(Math.random() * 900 + 100)}`);
-          const { jobs, idempotencyKey } = await relay.createBundle(request);
-          rememberBundle(jobs, request);
-          upsertJobs(jobs);
-          toast.success(
-            "Atomic bundle dispatched",
-            jobs.length > 0 ? jobs.map((j) => `${roleLabel(j.role)} → ${j.printer_name ?? j.printer_id ?? "?"} (${j.status})`).join("\n") : `Idempotency-Key ${idempotencyKey}`,
-          );
-          if (jobs.length === 0) void refresh();
-        }),
-
-      dispatchRollo: () => guard("Rollo job failed", () => submitJob(rolloReturnRequest(), "ZPL → Rollo raster job submitted")),
-
-      printZplLive: (zpl: string, sourceDpi: 203 | 300, source?: string, metadata?: Record<string, string>) =>
-        guard("Live print failed", () => submitJob(liveZplJobRequest(zpl, sourceDpi, source, metadata), "Printing live to Bench 04")),
+        } catch (err) {
+          toast.error("Couldn't drop the bench network", explainError(err));
+        }
+      },
     };
-  }, [toast, upsertJobs, refresh, refreshSim, simReachable, simStatus]);
+  }, [toast, optimistic, refresh, refreshSim]);
 }

@@ -1225,8 +1225,26 @@ export function activeLabelEngine(): "wasm" | "ts" {
  */
 export async function loadWasmCompiler(moduleUrl: string): Promise<boolean> {
   try {
-    const mod = (await import(/* @vite-ignore */ moduleUrl)) as Partial<WasmLabelCompiler> & { default?: () => Promise<unknown> };
-    if (typeof mod.default === "function") await mod.default();
+    let mod: Partial<WasmLabelCompiler> & { default?: (arg?: unknown) => Promise<unknown> };
+    let wasmUrl: URL | undefined;
+    if (typeof window !== "undefined" && typeof Blob !== "undefined" && typeof URL.createObjectURL === "function" && moduleUrl.startsWith("/")) {
+      const resolved = new URL(moduleUrl, window.location.href);
+      const res = await fetch(resolved);
+      if (!res.ok) return false;
+      const code = await res.text();
+      const blobUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+      try {
+        mod = (await import(/* @vite-ignore */ blobUrl)) as typeof mod;
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      wasmUrl = new URL("label_dsl_wasm_bg.wasm", resolved);
+    } else {
+      mod = (await import(/* @vite-ignore */ moduleUrl)) as typeof mod;
+    }
+    if (typeof mod.default === "function") {
+      await (wasmUrl ? mod.default({ module_or_path: wasmUrl }) : mod.default());
+    }
     if (typeof mod.compile_dsl_to_zpl !== "function" || typeof mod.compile_dsl_to_svg !== "function") return false;
     registerWasmCompiler(mod as WasmLabelCompiler);
     return true;

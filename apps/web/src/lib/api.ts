@@ -217,3 +217,15 @@ export function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
 }
+
+/** The same failure in plain words for operator-facing toasts (no error codes). */
+export function explainError(err: unknown): string {
+  let text: string;
+  if (err instanceof ApiError) text = err.message;
+  else if (err instanceof DOMException && err.name === "TimeoutError") text = "The request timed out";
+  else if (err instanceof TypeError) text = "Couldn't reach the print service";
+  else if (err instanceof Error) text = err.message;
+  else text = String(err);
+  text = text.trim();
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}

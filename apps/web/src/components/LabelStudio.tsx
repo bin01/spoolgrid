@@ -1,28 +1,10 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { validateZpl } from "@spoolgrid/protocol";
-import {
-  Braces,
-  ChevronDown,
-  CircleCheck,
-  CircleX,
-  CloudOff,
-  Cpu,
-  FileCode2,
-  FolderOpen,
-  Printer,
-  RotateCcw,
-  Ruler,
-  Save,
-  Sparkles,
-  Tag,
-  Trash2,
-  TriangleAlert,
-  WandSparkles,
-} from "lucide-react";
-import { CONTROL_HTTP } from "../config";
+import { CircleCheck, CircleX, Printer, Sparkles, Trash2 } from "lucide-react";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
 import type { OperatorActions } from "../hooks/useOperatorActions";
-import { describeError } from "../lib/api";
+import { useOptimisticCollection } from "../hooks/useOptimisticCollection";
+import { explainError } from "../lib/api";
 import { control, isControlOffline, localTemplates, type LabelTemplate } from "../lib/controlApi";
 import {
   COMPLIANCE_PRESETS,
@@ -41,21 +23,27 @@ import {
   type CompiledLabelDsl,
   type ComplianceStandard,
   type Dpi,
+  type Gs1Check,
   type LabelDocument,
   type PresetId,
   type Variables,
 } from "../lib/labelDsl";
+import { newOptimisticId } from "../lib/optimistic";
 import { useToast } from "./Toaster";
-import { Button, Chip, CopyButton, Label, Panel, PanelHeader, Pill, cx } from "./ui";
+import { Badge, Button, Card, CodeBlock, CopyButton, Disclosure, IconButton, Label, RowChevron, Segmented, cx, inputClass } from "./ui";
 
-const PROMPT_PLACEHOLDER = "e.g. Walmart DC 6021 carton label with PO#, Dept, Carton X of Y, and SSCC-18 barcode";
+const PRESET_LABEL: Record<PresetId, string> = {
+  walmart_carton: "Walmart Carton",
+  target_pallet: "Target Pallet",
+  amazon_fba: "Amazon FBA",
+};
 
-const VAR_LABELS: Record<string, string> = {
+const FIELD_LABEL: Record<(typeof CORE_VARIABLES)[number], string> = {
   sscc18: "SSCC-18",
-  po_number: "PO number",
-  ship_to: "Ship to",
-  sku: "SKU / item",
-  qty: "Quantity",
+  po_number: "PO #",
+  ship_to: "Ship To",
+  sku: "SKU",
+  qty: "Qty",
 };
 
 const STANDARD_LABEL: Record<ComplianceStandard, string> = {
@@ -65,7 +53,7 @@ const STANDARD_LABEL: Record<ComplianceStandard, string> = {
   internal_sku: "Internal SKU",
 };
 
-type Origin = { kind: "preset"; id: PresetId } | { kind: "generated"; source: "ai" | "deterministic" | "local" } | { kind: "template"; name: string } | { kind: "edited" };
+type ViewMode = "preview" | "zpl" | "json";
 
 interface ActiveTemplate {
   id: string;
@@ -75,37 +63,38 @@ interface ActiveTemplate {
 }
 
 const pretty = (doc: LabelDocument) => JSON.stringify(doc, null, 2);
+const templateId = (t: LabelTemplate) => t.template_id;
+const humanizeField = (name: string) => name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 
+/** Compliance Studio: pick a retailer, fill five fields, see the exact label, print it. */
 export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions: OperatorActions; relayAvailable: boolean; controlPlane: ControlPlaneView }) {
   const toast = useToast();
   const controlOnline = controlPlane.status === "online";
 
   // ---------------- Document state ----------------
   const [presetId, setPresetId] = useState<PresetId>("walmart_carton");
+  const [presetActive, setPresetActive] = useState(true);
   const [standard, setStandard] = useState<ComplianceStandard>("retail_gs1_sscc18");
   const [dpi, setDpi] = useState<Dpi>(203);
   const [doc, setDoc] = useState<LabelDocument>(() => buildPreset("walmart_carton", 203));
   const [docText, setDocText] = useState(() => pretty(buildPreset("walmart_carton", 203)));
   const [docError, setDocError] = useState<string | null>(null);
-  const [origin, setOrigin] = useState<Origin>({ kind: "preset", id: "walmart_carton" });
   const [vars, setVars] = useState<Variables>({});
   const [prompt, setPrompt] = useState("");
-  const [genWarnings, setGenWarnings] = useState<string[]>([]);
-  const [jsonOpen, setJsonOpen] = useState(false);
-  const [zplOpen, setZplOpen] = useState(false);
-  const [moreVarsOpen, setMoreVarsOpen] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [mode, setMode] = useState<ViewMode>("preview");
   const [engine, setEngine] = useState(activeLabelEngine);
 
-  const loadDoc = useCallback((next: LabelDocument, nextOrigin: Origin, resetVars = true) => {
+  const loadDoc = useCallback((next: LabelDocument, resetVars = true) => {
     setDoc(next);
     setDocText(pretty(next));
     setDocError(null);
-    setOrigin(nextOrigin);
     setDpi(next.dpi ?? 203);
     if (resetVars) setVars({});
   }, []);
 
-  // Load the compiled Rust taffy WASM compiler (falls back cleanly to pure TS if unavailable).
+  // Load the compiled Rust compiler (falls back cleanly to the TypeScript one if unavailable).
   useEffect(() => {
     const url = import.meta.env.VITE_LABEL_DSL_WASM_URL ?? "/wasm/label_dsl_wasm.js";
     if (!url) return;
@@ -118,15 +107,13 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
   const deferredDoc = useDeferredValue(doc);
   const deferredVars = useDeferredValue(vars);
   const lastGood = useRef<CompiledLabelDsl | null>(null);
-  const { compiled, compileError, compileMs } = useMemo(() => {
-    const t0 = performance.now();
+  const { compiled, compileError } = useMemo(() => {
     try {
       const out = compileLabelDsl(deferredDoc, deferredVars);
       lastGood.current = out;
-      return { compiled: out, compileError: null as string | null, compileMs: performance.now() - t0 };
+      return { compiled: out, compileError: null as string | null };
     } catch (e) {
-      const msg = e instanceof LabelDslError ? `${e.code}: ${e.message}` : (e as Error).message;
-      return { compiled: null, compileError: msg, compileMs: performance.now() - t0 };
+      return { compiled: null, compileError: e instanceof LabelDslError ? e.message : (e as Error).message };
     }
     // `engine` forces a recompile once WASM finishes loading.
   }, [deferredDoc, deferredVars, engine]);
@@ -143,10 +130,11 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
   const selectPreset = (id: PresetId) => {
     const meta = COMPLIANCE_PRESETS.find((p) => p.id === id)!;
     setPresetId(id);
+    setPresetActive(true);
     setStandard(meta.standard);
-    setGenWarnings([]);
+    setNotes([]);
     setActiveTemplate(null);
-    loadDoc(buildPreset(id, dpi), { kind: "preset", id });
+    loadDoc(buildPreset(id, dpi));
   };
 
   const changeDpi = (next: Dpi) => {
@@ -165,55 +153,63 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
       setDoc(parsed.doc);
       setDpi(parsed.doc.dpi ?? 203);
       setDocError(null);
-      setOrigin((o) => (o.kind === "edited" ? o : { kind: "edited" }));
+      setPresetActive(false);
     } else {
       setDocError(parsed.error);
     }
   };
 
-  // ---------------- AI routing-guide generation ----------------
+  // ---------------- Generate from a description ----------------
   const retailer = COMPLIANCE_PRESETS.find((p) => p.id === presetId)?.retailer;
   const generate = async () => {
-    const text = prompt.trim() || PROMPT_PLACEHOLDER.replace(/^e\.g\. /, "");
-    const fallbackLocal = (reason: string) => {
+    const text = prompt.trim();
+    if (!text) return;
+    const useLocal = (note?: string) => {
       const local = synthesizeLabelFromPrompt(text, { standard, dpi, retailer });
       setPresetId(local.presetId);
+      setPresetActive(false);
       setStandard(local.standard);
-      setGenWarnings([reason, ...local.warnings]);
+      setNotes([...(note ? [note] : []), ...local.warnings]);
       setActiveTemplate(null);
-      loadDoc(local.document, { kind: "generated", source: "local" });
+      loadDoc(local.document);
     };
     if (controlPlane.status === "offline") {
-      fallbackLocal(`Control Plane offline (${CONTROL_HTTP}): generated with the in-browser routing-guide synthesizer.`);
+      useLocal();
       return;
     }
+    setGenerating(true);
     try {
       const res = await control.generateLabel({ prompt: text, standard, dpi, retailer });
       const parsed = parseLabelDocument(res.document);
       if (!parsed.ok) {
-        fallbackLocal(`Control Plane returned a document that fails schema validation (${parsed.error}); used the local synthesizer instead.`);
+        useLocal("The generated label wasn't valid, so a built-in layout was used instead.");
         return;
       }
       setStandard(res.standard);
-      setGenWarnings(res.warnings);
+      setPresetActive(false);
+      setNotes(res.warnings);
       setActiveTemplate(null);
-      loadDoc(parsed.doc, { kind: "generated", source: res.source });
-      toast.success("Label DSL generated", `${STANDARD_LABEL[res.standard] ?? res.standard} · ${res.source === "ai" ? "AI synthesized" : "deterministic synthesizer"}`);
+      loadDoc(parsed.doc);
     } catch (err) {
       if (isControlOffline(err)) {
-        fallbackLocal(`Control Plane unreachable (${CONTROL_HTTP}): generated with the in-browser synthesizer.`);
+        useLocal();
         void controlPlane.recheck();
       } else {
-        toast.error("Generate DSL failed", describeError(err));
+        toast.error("Couldn't generate a label", explainError(err));
       }
+    } finally {
+      setGenerating(false);
     }
   };
 
-  // ---------------- Templates ----------------
+  // ---------------- Saved templates (optimistic) ----------------
   const [templates, setTemplates] = useState<LabelTemplate[]>([]);
   const [templateStore, setTemplateStore] = useState<"control" | "local">("local");
   const [activeTemplate, setActiveTemplate] = useState<ActiveTemplate | null>(null);
   const [templateName, setTemplateName] = useState("");
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const optimisticTemplates = useOptimisticCollection<LabelTemplate>(templateId);
+  const shownTemplates = optimisticTemplates.view(templates);
 
   const refreshTemplates = useCallback(async () => {
     if (controlOnline) {
@@ -222,7 +218,7 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
         setTemplateStore("control");
         return;
       } catch (err) {
-        if (!isControlOffline(err)) toast.error("Could not load templates", describeError(err));
+        if (!isControlOffline(err)) toast.error("Couldn't load saved templates", explainError(err));
       }
     }
     setTemplates(localTemplates.list());
@@ -233,550 +229,413 @@ export function LabelStudio({ actions, relayAvailable, controlPlane }: { actions
     if (controlPlane.status !== "checking") void refreshTemplates();
   }, [controlPlane.status, refreshTemplates]);
 
-  const docForSave = (): string => JSON.stringify({ ...doc, variables: { ...doc.variables, ...vars } });
   const defaultName = () => templateName.trim() || activeTemplate?.name || COMPLIANCE_PRESETS.find((p) => p.id === presetId)?.title || "Compliance label";
+  const canUpdate = !!activeTemplate && activeTemplate.store === templateStore;
 
+  /** Saves on click: the row (or its new version) shows immediately and is rolled back if the save fails. */
   const saveTemplate = async (asNew: boolean) => {
     if (docError) {
-      toast.error("Fix the DSL JSON before saving", docError);
+      toast.error("Fix the label JSON before saving", docError);
+      setMode("json");
       return;
     }
     const name = defaultName();
-    const dsl_json = docForSave();
-    const update = !asNew && activeTemplate?.store === templateStore ? activeTemplate : null;
+    const dsl_json = JSON.stringify({ ...doc, variables: { ...doc.variables, ...vars } });
+    const update = !asNew && canUpdate ? activeTemplate : null;
+    const store = templateStore;
+    const now = Date.now();
+    setTemplatesOpen(true);
+
+    const settle = update
+      ? optimisticTemplates.patch(update.id, { name, dsl_json, version: update.version + 1, updated_at_ms: now })
+      : optimisticTemplates.insert({ template_id: newOptimisticId(), org_id: "", name, standard, dsl_json, version: 1, created_at_ms: now, updated_at_ms: now });
+    const previous = activeTemplate;
+    if (update) setActiveTemplate({ ...update, name, version: update.version + 1 });
+    setTemplateName(name);
+
     try {
       const saved =
-        templateStore === "control"
+        store === "control"
           ? update
             ? await control.updateTemplate(update.id, { name, dsl_json })
             : await control.saveTemplate({ name, standard, dsl_json })
           : update
             ? localTemplates.update(update.id, { name, dsl_json })
             : localTemplates.save({ name, standard, dsl_json });
-      setActiveTemplate({ id: saved.template_id, name: saved.name, version: saved.version, store: templateStore });
-      setTemplateName(saved.name);
-      toast.success(`${update ? "Updated" : "Saved"} “${saved.name}” · v${saved.version}`, templateStore === "control" ? "Stored in Control Plane D1" : "Stored in this browser (Control Plane offline)");
-      await refreshTemplates();
+      setTemplates((list) => [saved, ...list.filter((t) => t.template_id !== saved.template_id)]);
+      setActiveTemplate({ id: saved.template_id, name: saved.name, version: saved.version, store });
+      settle();
+      toast.success(`Saved “${saved.name}”`, `Version ${saved.version}${store === "local" ? ", kept in this browser" : ""}.`);
     } catch (err) {
-      toast.error("Save failed", describeError(err));
+      settle();
+      setActiveTemplate(previous);
+      toast.error(`Couldn't save “${name}”`, `${explainError(err)} Your label is unchanged.`);
     }
   };
 
   const loadTemplate = (t: LabelTemplate) => {
     const parsed = parseLabelDocument(t.dsl_json);
     if (!parsed.ok) {
-      toast.error(`Template “${t.name}” is not a valid label document`, parsed.error);
+      toast.error(`“${t.name}” can't be opened`, parsed.error);
       return;
     }
     setStandard(t.standard);
-    setGenWarnings([]);
+    setPresetActive(false);
+    setNotes([]);
     setActiveTemplate({ id: t.template_id, name: t.name, version: t.version, store: templateStore });
     setTemplateName(t.name);
-    loadDoc(parsed.doc, { kind: "template", name: t.name });
+    loadDoc(parsed.doc);
   };
 
+  /** Deletes on click; the row comes back if the delete fails. */
   const deleteTemplate = async (t: LabelTemplate) => {
+    const settle = optimisticTemplates.remove(t.template_id);
+    const wasActive = activeTemplate?.id === t.template_id ? activeTemplate : null;
+    if (wasActive) setActiveTemplate(null);
     try {
       if (templateStore === "control") await control.deleteTemplate(t.template_id);
       else localTemplates.remove(t.template_id);
-      if (activeTemplate?.id === t.template_id) setActiveTemplate(null);
-      toast.info(`Deleted “${t.name}”`);
-      await refreshTemplates();
+      setTemplates((list) => list.filter((x) => x.template_id !== t.template_id));
+      settle();
     } catch (err) {
-      toast.error("Delete failed", describeError(err));
+      settle();
+      if (wasActive) setActiveTemplate(wasActive);
+      toast.error(`Couldn't delete “${t.name}”`, `${explainError(err)} It's still saved.`);
     }
   };
 
   // ---------------- Print ----------------
   const printable = !!compiled && !!validation?.valid && !docError;
   const print = () => {
-    if (!compiled) return Promise.resolve();
-    return actions.printZplLive(compiled.zpl, dpi, "label-studio", {
+    if (!compiled) return;
+    actions.printLabel(compiled.zpl, dpi, "label-studio", {
       label_standard: standard,
       ...(activeTemplate ? { template_id: activeTemplate.id, template_version: String(activeTemplate.version) } : {}),
     });
   };
 
-  const originLabel =
-    origin.kind === "preset"
-      ? "Built-in preset"
-      : origin.kind === "generated"
-        ? origin.source === "ai"
-          ? "AI generated"
-          : origin.source === "deterministic"
-            ? "Control Plane synthesizer"
-            : "Local synthesizer"
-        : origin.kind === "template"
-          ? `Template · ${origin.name}`
-          : "Edited JSON";
-
   const ssccValue = valueOf("sscc18");
   const ssccBody = /^\d{17}$/.test(ssccValue) ? ssccValue : null;
+  const ssccCheck = checks.find((c) => c.kind === "SSCC-18");
+  const errors = validation?.issues.filter((i) => i.severity === "error") ?? [];
+  const warnings = [...(compiled?.warnings ?? []).map((w) => w.message), ...(validation?.issues.filter((i) => i.severity === "warning") ?? []).map((w) => w.message)];
+  const widthIn = doc.width_in ?? 4;
+  const heightIn = doc.height_in ?? 6;
 
   return (
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
-      {/* ====================== Left pane: authoring ====================== */}
-      <div className="space-y-4">
-        <Panel>
-          <PanelHeader
-            icon={<Tag className="size-4" />}
-            title="Retail Compliance Label Studio"
-            subtitle="Flexbox label DSL → native ZPL II · GS1-128 checked before it prints"
-            actions={
-              controlOnline ? (
-                <Pill tone="ok" dot>
-                  Control Plane
-                </Pill>
-              ) : (
-                <Pill tone="neutral" title={`Not reachable at ${CONTROL_HTTP}`}>
-                  <CloudOff className="size-3" /> Local
-                </Pill>
-              )
-            }
-          />
-          <div className="space-y-4 p-4">
-            <div>
-              <Label>Retailer standard</Label>
-              <div className="mt-2 flex flex-wrap gap-1.5" role="radiogroup" aria-label="Compliance preset">
-                {COMPLIANCE_PRESETS.map((p) => {
-                  const active = origin.kind === "preset" ? origin.id === p.id : presetId === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      title={`${p.title} · ${p.blurb}`}
-                      onClick={() => selectPreset(p.id)}
-                      className={cx(
-                        "inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium ring-1 ring-inset transition-colors",
-                        active ? "bg-fg text-ink-950 ring-fg" : "bg-ink-850 text-fg-muted ring-ink-600 hover:text-fg hover:ring-ink-500",
-                      )}
-                    >
-                      {p.retailer}
-                      <span className={cx("font-mono text-[10px]", active ? "text-ink-700" : "text-fg-faint")}>{p.id === "amazon_fba" ? "FBA" : p.id === "target_pallet" ? "PALLET" : "CARTON"}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <p className="mt-1.5 text-[11px] text-fg-subtle">{COMPLIANCE_PRESETS.find((p) => p.id === presetId)?.title}</p>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between">
-                <Label className="flex items-center gap-1.5">
-                  <Sparkles className="size-3" /> AI routing-guide prompt
-                </Label>
-                <select
-                  aria-label="Compliance standard"
-                  value={standard}
-                  onChange={(e) => setStandard(e.target.value as ComplianceStandard)}
-                  className="h-6 rounded-[5px] border border-ink-600 bg-ink-900 px-1.5 font-mono text-[10.5px] text-fg-muted outline-none focus:border-ink-500"
-                >
-                  {(Object.keys(STANDARD_LABEL) as ComplianceStandard[]).map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <textarea
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void generate();
-                }}
-                rows={3}
-                placeholder={PROMPT_PLACEHOLDER}
-                className="mt-2 w-full resize-none rounded-md border border-ink-600 bg-ink-950 px-3 py-2 text-[13px] leading-relaxed text-fg outline-none placeholder:text-fg-faint focus:border-ink-500"
-              />
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-fg-subtle">
-                  {controlOnline ? (
-                    <>
-                      <span className="font-mono">POST /v1/studio/generate</span> · ⌘↵
-                    </>
-                  ) : (
-                    "Offline: uses the in-browser synthesizer"
-                  )}
-                </span>
-                <Button size="sm" variant="primary" icon={<WandSparkles className="size-3.5" />} onClick={generate}>
-                  Generate DSL
-                </Button>
-              </div>
-              {genWarnings.length > 0 && (
-                <ul className="mt-2 space-y-1 rounded-md bg-warn-soft px-3 py-2 text-[11px] leading-relaxed text-warn ring-1 ring-inset ring-warn/25">
-                  {genWarnings.map((w, i) => (
-                    <li key={i}>{w}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between">
-                <Label>Live variables</Label>
-                {Object.keys(vars).length > 0 && (
-                  <Button size="xs" variant="ghost" icon={<RotateCcw className="size-3" />} onClick={() => setVars({})}>
-                    Reset to defaults
-                  </Button>
-                )}
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                {CORE_VARIABLES.map((name) => {
-                  const used = referenced.includes(name);
-                  const check = name === "sscc18" ? checks.find((c) => c.kind === "SSCC-18") : undefined;
-                  return (
-                    <label key={name} className={cx("block text-[11px]", name === "sscc18" || name === "ship_to" ? "col-span-2" : "", used ? "text-fg-muted" : "text-fg-faint")}>
-                      <span className="flex items-center justify-between">
-                        <span>
-                          {VAR_LABELS[name]} <span className="font-mono text-fg-faint">{`{{${name}}}`}</span>
-                        </span>
-                        {!used && <span className="text-fg-faint">not on this label</span>}
-                        {check && used && (
-                          <span className={check.ok ? "text-ok" : "text-bad"}>{check.ok ? `check digit ${check.actual} ✓` : check.expected !== undefined ? `check digit should be ${check.expected}` : "needs 18 digits"}</span>
-                        )}
-                      </span>
-                      <div className="mt-1 flex gap-1">
-                        <input
-                          value={valueOf(name)}
-                          onChange={(e) => setVar(name, name === "sscc18" ? e.target.value.replace(/\D/g, "").slice(0, 18) : e.target.value)}
-                          disabled={!used}
-                          inputMode={name === "sscc18" || name === "qty" ? "numeric" : undefined}
-                          spellCheck={false}
-                          className={cx(
-                            "h-8 w-full min-w-0 rounded-md border bg-ink-950 px-2 font-mono text-[12px] text-fg outline-none focus:border-ink-500 disabled:opacity-50",
-                            check && !check.ok ? "border-bad/60" : "border-ink-600",
-                          )}
-                        />
-                        {name === "sscc18" && ssccBody && (
-                          <Button size="sm" variant="secondary" onClick={() => setVar("sscc18", makeSscc18(ssccBody))} title="Append the GS1 Mod-10 check digit">
-                            + check digit
-                          </Button>
-                        )}
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-              {extraVars.length > 0 && (
-                <div className="mt-2">
-                  <button type="button" onClick={() => setMoreVarsOpen((o) => !o)} className="flex items-center gap-1 text-[11px] text-fg-subtle hover:text-fg-muted" aria-expanded={moreVarsOpen}>
-                    <ChevronDown className={cx("size-3 transition-transform", !moreVarsOpen && "-rotate-90")} />
-                    {extraVars.length} more field{extraVars.length === 1 ? "" : "s"} on this label
-                  </button>
-                  {moreVarsOpen && (
-                    <div className="mt-2 grid grid-cols-2 gap-2">
-                      {extraVars.map((name) => (
-                        <label key={name} className="block min-w-0 text-[10.5px] text-fg-subtle">
-                          <span className="font-mono">{name}</span>
-                          <input
-                            value={valueOf(name)}
-                            onChange={(e) => setVar(name, e.target.value)}
-                            spellCheck={false}
-                            className="mt-0.5 h-7 w-full rounded-md border border-ink-600 bg-ink-950 px-2 font-mono text-[11.5px] text-fg outline-none focus:border-ink-500"
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* DSL JSON drawer */}
-          <div className="border-t border-ink-700">
-            <button type="button" onClick={() => setJsonOpen((o) => !o)} aria-expanded={jsonOpen} className="flex w-full items-center justify-between px-4 py-2.5 text-left hover:bg-ink-850">
-              <span className="flex items-center gap-2 text-[12px] font-medium text-fg">
-                <Braces className="size-3.5 text-fg-subtle" /> Label DSL JSON
-                <Chip>{originLabel}</Chip>
-              </span>
-              <span className="flex items-center gap-2">
-                {docError ? <Pill tone="bad">invalid</Pill> : <span className="font-mono text-[10.5px] text-fg-subtle num">{docText.length.toLocaleString()} B</span>}
-                <ChevronDown className={cx("size-3.5 text-fg-subtle transition-transform", !jsonOpen && "-rotate-90")} />
-              </span>
-            </button>
-            {jsonOpen && (
-              <div className="px-4 pb-4">
-                <textarea
-                  aria-label="Label DSL JSON"
-                  value={docText}
-                  onChange={(e) => editJson(e.target.value)}
-                  spellCheck={false}
-                  wrap="off"
+    <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[380px_minmax(0,1fr)]">
+      {/* ====================== Left: what goes on the label ====================== */}
+      <div className="space-y-6">
+        <div>
+          <Label>Retailer</Label>
+          <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Retailer preset">
+            {COMPLIANCE_PRESETS.map((p) => {
+              const active = presetActive && presetId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  title={p.title}
+                  onClick={() => selectPreset(p.id)}
                   className={cx(
-                    "h-[340px] w-full resize-y rounded-md border bg-ink-950 p-3 font-mono text-[11px] leading-[17px] text-fg outline-none",
-                    docError ? "border-bad/60" : "border-ink-600 focus:border-ink-500",
+                    "inline-flex h-8 items-center rounded-full border px-3.5 text-sm font-medium transition-transform duration-100 active:scale-[0.98]",
+                    active ? "border-ink bg-ink text-white" : "border-line-strong bg-surface text-ink hover:bg-tint",
                   )}
-                />
-                <div className="mt-1.5 flex items-start justify-between gap-2 text-[11px]">
-                  {docError ? <span className="text-bad">{docError}</span> : <span className="text-fg-subtle">Matches agent/crates/label-dsl schema.rs · unknown fields rejected</span>}
-                  <CopyButton value={docText} />
-                </div>
-              </div>
+                >
+                  {PRESET_LABEL[p.id]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void generate();
+          }}
+        >
+          <Label htmlFor="label-prompt">Or describe it</Label>
+          <div className="mt-2 flex gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Sparkles className="pointer-events-none absolute left-2.5 top-2 size-4 text-faint" aria-hidden />
+              <input id="label-prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Describe a retailer compliance label..." className={cx(inputClass, "pl-8")} />
+            </div>
+            <Button type="submit" loading={generating} disabled={!prompt.trim()}>
+              Generate
+            </Button>
+          </div>
+          {notes.length > 0 && (
+            <ul className="mt-2 space-y-1 rounded-md bg-warn-soft px-3 py-2 text-xs text-warn-ink">
+              {notes.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </form>
+
+        <div>
+          <div className="flex items-center justify-between">
+            <Label>Label fields</Label>
+            {Object.keys(vars).length > 0 && (
+              <button type="button" className="text-xs font-medium text-muted hover:text-ink" onClick={() => setVars({})}>
+                Reset fields
+              </button>
             )}
           </div>
-        </Panel>
+          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-3">
+            {CORE_VARIABLES.map((name) => {
+              const used = referenced.includes(name);
+              const check = name === "sscc18" && used ? ssccCheck : undefined;
+              const wide = name === "sscc18" || name === "ship_to";
+              const id = `field-${name}`;
+              return (
+                <div key={name} className={cx("min-w-0", wide && "col-span-2")}>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <label htmlFor={id} className={cx("text-xs font-medium", used ? "text-ink" : "text-subtle")}>
+                      {FIELD_LABEL[name]}
+                    </label>
+                    {!used && <span className="text-xs text-subtle">Not on this label</span>}
+                    {check && <span className={cx("num text-xs", check.ok ? "text-ok-ink" : "text-bad-ink")}>{checkDigitCopy(check)}</span>}
+                  </div>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      id={id}
+                      value={valueOf(name)}
+                      onChange={(e) => setVar(name, name === "sscc18" ? e.target.value.replace(/\D/g, "").slice(0, 18) : e.target.value)}
+                      disabled={!used}
+                      inputMode={name === "sscc18" || name === "qty" ? "numeric" : undefined}
+                      spellCheck={false}
+                      aria-invalid={check ? !check.ok : undefined}
+                      className={cx(inputClass, (name === "sscc18" || name === "qty") && "num", check && !check.ok && "border-bad focus:border-bad focus:ring-bad/15")}
+                    />
+                    {name === "sscc18" && ssccBody && (
+                      <Button onClick={() => setVar("sscc18", makeSscc18(ssccBody))} title="Works out and appends the GS1 check digit">
+                        Add check digit
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
 
-        {/* Saved templates */}
-        <Panel>
-          <PanelHeader
-            icon={<FolderOpen className="size-4" />}
-            title="Saved templates"
-            subtitle={templateStore === "control" ? "Control Plane D1 · versioned per org" : "This browser only (Control Plane offline)"}
-            actions={<Chip>{templates.length}</Chip>}
-          />
-          <div className="space-y-3 p-4">
-            <div className="flex gap-1.5">
-              <input
-                value={templateName}
-                onChange={(e) => setTemplateName(e.target.value)}
-                placeholder={defaultName()}
-                aria-label="Template name"
-                className="h-7 min-w-0 flex-1 rounded-md border border-ink-600 bg-ink-950 px-2 text-[12px] text-fg outline-none placeholder:text-fg-faint focus:border-ink-500"
-              />
-              <Button size="sm" variant="secondary" icon={<Save className="size-3.5" />} onClick={() => saveTemplate(false)} disabled={!!docError}>
-                {activeTemplate && activeTemplate.store === templateStore ? `Save v${activeTemplate.version + 1}` : "Save Template"}
+          {extraVars.length > 0 && (
+            <Disclosure className="mt-3" summary={`${extraVars.length} more ${extraVars.length === 1 ? "field" : "fields"} on this label`}>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-3">
+                {extraVars.map((name) => (
+                  <div key={name} className="min-w-0">
+                    <label htmlFor={`field-${name}`} className="block truncate text-xs font-medium text-ink">
+                      {humanizeField(name)}
+                    </label>
+                    <input id={`field-${name}`} value={valueOf(name)} onChange={(e) => setVar(name, e.target.value)} spellCheck={false} className={cx(inputClass, "mt-1")} />
+                  </div>
+                ))}
+              </div>
+            </Disclosure>
+          )}
+        </div>
+
+        <div className="border-t border-line pt-3">
+          <Disclosure summary="Saved templates" meta={shownTemplates.length > 0 ? String(shownTemplates.length) : undefined} open={templatesOpen} onToggle={setTemplatesOpen}>
+            <div className="flex gap-2">
+              <input value={templateName} onChange={(e) => setTemplateName(e.target.value)} placeholder={defaultName()} aria-label="Template name" className={inputClass} />
+              <Button disabled={!!docError} onClick={() => void saveTemplate(true)}>
+                Save as new
               </Button>
-              {activeTemplate && activeTemplate.store === templateStore && (
-                <Button size="sm" variant="ghost" onClick={() => saveTemplate(true)} disabled={!!docError}>
-                  Save as new
-                </Button>
-              )}
             </div>
-            {templates.length === 0 ? (
-              <p className="text-[11.5px] text-fg-subtle">No saved templates yet. Save the current label to reuse it across benches and integrations.</p>
+            {shownTemplates.length === 0 ? (
+              <p className="mt-3 text-sm text-muted">Nothing saved yet. Save this label to reuse it on any bench.</p>
             ) : (
-              <ul className="divide-y divide-ink-700 overflow-hidden rounded-md border border-ink-700">
-                {templates.map((t) => (
-                  <li key={t.template_id} className={cx("flex items-center gap-2 px-3 py-2", activeTemplate?.id === t.template_id && "bg-ink-850")}>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[12.5px] text-fg">{t.name}</div>
-                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-fg-subtle">
-                        <span>{STANDARD_LABEL[t.standard] ?? t.standard}</span>·<span>v{t.version}</span>·<span>{new Date(t.updated_at_ms).toLocaleDateString()}</span>
-                      </div>
-                    </div>
-                    <Button size="xs" variant="secondary" onClick={() => loadTemplate(t)}>
-                      Load
-                    </Button>
-                    <Button size="xs" variant="ghost" aria-label={`Delete ${t.name}`} icon={<Trash2 className="size-3" />} onClick={() => deleteTemplate(t)} />
+              <ul className="mt-3 divide-y divide-line overflow-hidden rounded-lg border border-line bg-surface">
+                {shownTemplates.map((t) => (
+                  <li key={t.template_id} className={cx("flex items-center", activeTemplate?.id === t.template_id && "bg-tint/70")}>
+                    <button type="button" className="group flex min-w-0 flex-1 items-center justify-between gap-3 py-2.5 pl-3 pr-1 text-left hover:bg-tint/70" onClick={() => loadTemplate(t)} aria-label={`Open template ${t.name}`}>
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-medium text-ink">{t.name}</span>
+                        <span className="num block truncate text-xs text-muted">
+                          {STANDARD_LABEL[t.standard] ?? t.standard} · v{t.version} · {new Date(t.updated_at_ms).toLocaleDateString()}
+                        </span>
+                      </span>
+                      <RowChevron />
+                    </button>
+                    <IconButton aria-label={`Delete template ${t.name}`} title="Delete template" className="mx-1" onClick={() => void deleteTemplate(t)}>
+                      <Trash2 className="size-3.5" aria-hidden />
+                    </IconButton>
                   </li>
                 ))}
               </ul>
             )}
-          </div>
-        </Panel>
-      </div>
-
-      {/* ====================== Right pane: preview ====================== */}
-      <div className="min-w-0 space-y-4">
-        <Panel className="overflow-hidden">
-          <PanelHeader
-            icon={<Ruler className="size-4" />}
-            title="Live preview · thermal stock"
-            subtitle={
-              shown
-                ? `${(doc.width_in ?? 4).toFixed(2)} × ${(doc.height_in ?? 6).toFixed(2)} in · ${shown.widthDots} × ${shown.heightDots} dots @ ${dpi} DPI`
-                : "Fix the errors below to render"
-            }
-            actions={
-              <>
-                <Pill tone={engine === "wasm" ? "info" : "neutral"} title={engine === "wasm" ? "Rust label-dsl (taffy) compiled to WASM" : "Pure TypeScript flexbox + ZPL fallback compiler"}>
-                  <Cpu className="size-3" />
-                  {engine === "wasm" ? "WASM · Rust" : "TS engine"}
-                </Pill>
-                <div className="flex rounded-md bg-ink-800 p-0.5 ring-1 ring-inset ring-ink-600" role="radiogroup" aria-label="Print head resolution">
-                  {([203, 300] as const).map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      role="radio"
-                      aria-checked={dpi === d}
-                      onClick={() => changeDpi(d)}
-                      className={cx("h-6 rounded-[5px] px-2 font-mono text-[11px] transition-colors", dpi === d ? "bg-ink-600 text-fg" : "text-fg-subtle hover:text-fg-muted")}
-                    >
-                      {d} DPI
-                    </button>
-                  ))}
-                </div>
-              </>
-            }
-          />
-          <LabelCanvas svg={shown?.svg ?? null} widthIn={doc.width_in ?? 4} heightIn={doc.height_in ?? 6} stale={!compiled && !!shown} />
-          <DiagnosticsBar compiled={compiled} compileError={compileError} validation={validation} checks={checks} compileMs={compileMs} />
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ink-700 px-4 py-3">
-            <div className="text-[11px] leading-relaxed text-fg-subtle">
-              Dispatches native ZPL to <span className="font-mono text-fg-muted">prn_zebra_bench04</span> via <span className="font-mono text-fg-muted">POST /v1/jobs</span> · faults hold for the operator
-            </div>
-            <Button
-              size="md"
-              variant="primary"
-              icon={<Printer className="size-4" />}
-              disabled={!printable || !relayAvailable}
-              title={!relayAvailable ? "Relay offline: run pnpm dev:relay" : !printable ? "Resolve the errors in the diagnostics bar first" : `Print ${dpi} DPI ZPL to Zebra Bench 04`}
-              onClick={print}
-            >
-              Print Live to Zebra Bench 04
-            </Button>
-          </div>
-        </Panel>
-
-        <Panel>
-          <button type="button" onClick={() => setZplOpen((o) => !o)} aria-expanded={zplOpen} className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-ink-850">
-            <span className="flex items-center gap-2 text-[13px] font-semibold text-fg">
-              <FileCode2 className="size-4 text-fg-subtle" /> Generated native ZPL
-            </span>
-            <span className="flex items-center gap-2 font-mono text-[10.5px] text-fg-subtle num">
-              {shown && (
-                <>
-                  {shown.zpl.trim().split("\n").length} lines · {new TextEncoder().encode(shown.zpl).length.toLocaleString()} B
-                </>
-              )}
-              <ChevronDown className={cx("size-3.5 transition-transform", !zplOpen && "-rotate-90")} />
-            </span>
-          </button>
-          {zplOpen && shown && (
-            <div className="border-t border-ink-700">
-              <div className="flex items-center justify-end px-3 py-1.5">
-                <CopyButton value={shown.zpl} label="Copy ZPL" />
-              </div>
-              <pre className="max-h-[380px] overflow-auto bg-ink-950 px-4 py-3 font-mono text-[11px] leading-[17px] text-fg-muted">{shown.zpl}</pre>
-            </div>
-          )}
-        </Panel>
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Preview canvas with inch rulers
-// ---------------------------------------------------------------------------
-
-function LabelCanvas({ svg, widthIn, heightIn, stale }: { svg: string | null; widthIn: number; heightIn: number; stale: boolean }) {
-  const RULER = 18;
-  const ticks = (inches: number) => Array.from({ length: Math.floor(inches * 4) + 1 }, (_, i) => i / 4);
-  return (
-    <div className="bg-[radial-gradient(circle_at_1px_1px,#20262d_1px,transparent_0)] bg-[length:16px_16px] px-6 py-6">
-      <div className="mx-auto w-full max-w-[460px]">
-        <div className="grid" style={{ gridTemplateColumns: `${RULER}px minmax(0,1fr)`, gridTemplateRows: `${RULER}px auto` }}>
-          <div />
-          {/* Horizontal ruler */}
-          <div className="relative border-b border-ink-500" aria-hidden>
-            {ticks(widthIn).map((t) => (
-              <span key={t} className="absolute bottom-0" style={{ left: `${(t / widthIn) * 100}%` }}>
-                <span className={cx("absolute bottom-0 w-px bg-fg-subtle", Number.isInteger(t) ? "h-2.5" : "h-1.5 bg-ink-500")} />
-                {Number.isInteger(t) && t > 0 && t < widthIn && <span className="absolute bottom-2.5 -translate-x-1/2 font-mono text-[9px] text-fg-subtle">{t}″</span>}
-              </span>
-            ))}
-          </div>
-          {/* Vertical ruler */}
-          <div className="relative border-r border-ink-500" aria-hidden>
-            {ticks(heightIn).map((t) => (
-              <span key={t} className="absolute right-0" style={{ top: `${(t / heightIn) * 100}%` }}>
-                <span className={cx("absolute right-0 h-px bg-fg-subtle", Number.isInteger(t) ? "w-2.5" : "w-1.5 bg-ink-500")} />
-                {Number.isInteger(t) && t > 0 && t < heightIn && <span className="absolute right-3 -translate-y-1/2 font-mono text-[9px] text-fg-subtle">{t}″</span>}
-              </span>
-            ))}
-          </div>
-          <div className="relative" style={{ aspectRatio: `${widthIn} / ${heightIn}` }}>
-            <div className="absolute inset-0 rounded-[3px] bg-white shadow-[0_1px_0_#ffffff10,0_12px_32px_-8px_#000000c0] ring-1 ring-black/40" />
-            {svg ? (
-              <div
-                className={cx("absolute inset-0 overflow-hidden rounded-[3px] [&>svg]:block [&>svg]:h-full [&>svg]:w-full", stale && "opacity-35 grayscale")}
-                // The SVG is produced by our own compiler from escaped text; it never contains script.
-                dangerouslySetInnerHTML={{ __html: svg }}
-              />
-            ) : null}
-            {stale && (
-              <div className="absolute inset-x-4 top-1/2 -translate-y-1/2 rounded-md bg-ink-950/90 px-3 py-2 text-center text-[11.5px] text-bad ring-1 ring-bad/40">
-                Last good render shown. This label will not compile as-is.
-              </div>
-            )}
-          </div>
+            <p className="mt-2 text-xs text-subtle">{templateStore === "control" ? "Shared with your whole organisation." : "Kept in this browser until the control plane is reachable."}</p>
+          </Disclosure>
         </div>
       </div>
+
+      {/* ====================== Right: the label itself ====================== */}
+      <Card className="min-w-0 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-2.5">
+          <div className="flex items-center gap-3">
+            <Segmented
+              ariaLabel="View"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { value: "preview", label: "Preview" },
+                { value: "zpl", label: "ZPL" },
+                { value: "json", label: "JSON" },
+              ]}
+            />
+            <Segmented
+              ariaLabel="Printhead resolution"
+              value={dpi}
+              onChange={changeDpi}
+              options={[
+                { value: 203, label: <span className="num">203 DPI</span> },
+                { value: 300, label: <span className="num">300 DPI</span> },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button disabled={!!docError} onClick={() => void saveTemplate(false)} title={canUpdate ? `Saves version ${activeTemplate.version + 1} of “${activeTemplate.name}”` : "Saves this label as a reusable template"}>
+              Save
+            </Button>
+            <Button
+              variant="primary"
+              icon={<Printer className="size-4" aria-hidden />}
+              disabled={!printable || !relayAvailable}
+              title={!relayAvailable ? "The print service isn't reachable right now" : !printable ? "Fix the problems listed below first" : "Prints this label on the Zebra at Bench 4"}
+              onClick={print}
+            >
+              Print to Bench 4
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line px-4 py-2">
+          <Gs1Badge checks={checks} valid={validation?.valid ?? false} compiled={!!compiled} />
+          <span className="num text-xs text-subtle" title={engine === "wasm" ? "Laid out by the Rust label compiler running in your browser (WebAssembly)" : "Laid out by the TypeScript label compiler"}>
+            {widthIn} × {heightIn} in{shown ? ` · ${shown.widthDots} × ${shown.heightDots} dots` : ""} · {engine === "wasm" ? "Rust WASM" : "TypeScript engine"}
+          </span>
+        </div>
+
+        {mode === "preview" && <LabelStage svg={shown?.svg ?? null} widthIn={widthIn} heightIn={heightIn} stale={!compiled && !!shown} />}
+
+        {mode === "zpl" && (
+          <div className="p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="num text-xs text-muted">{shown ? `${shown.zpl.trim().split("\n").length} lines of native ZPL II` : "Nothing to show yet"}</span>
+              {shown && <CopyButton value={shown.zpl} label="Copy ZPL" />}
+            </div>
+            <CodeBlock className="max-h-[560px]">{shown?.zpl ?? ""}</CodeBlock>
+          </div>
+        )}
+
+        {mode === "json" && (
+          <div className="p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className={cx("text-xs", docError ? "text-bad-ink" : "text-muted")}>{docError ?? "Edit the label layout directly. The preview follows as you type."}</span>
+              <CopyButton value={docText} label="Copy JSON" />
+            </div>
+            <textarea
+              aria-label="Label layout JSON"
+              value={docText}
+              onChange={(e) => editJson(e.target.value)}
+              spellCheck={false}
+              wrap="off"
+              className={cx("block h-[560px] w-full resize-y rounded-md border bg-tint px-3 py-2.5 font-mono text-xs leading-5 text-ink outline-none focus:ring-2", docError ? "border-bad focus:ring-bad/15" : "border-line focus:border-brand focus:ring-brand/15")}
+            />
+          </div>
+        )}
+
+        {(compileError || errors.length > 0 || warnings.length > 0) && (
+          <ul className="space-y-1 border-t border-line px-4 py-3 text-sm" aria-label="Problems with this label">
+            {compileError && <li className="text-bad-ink">{compileError}</li>}
+            {errors.map((e, i) => (
+              <li key={`e${i}`} className="text-bad-ink">
+                {e.message}
+              </li>
+            ))}
+            {warnings.slice(0, 4).map((w, i) => (
+              <li key={`w${i}`} className="text-warn-ink">
+                {w}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// GS1-128 + validateZpl diagnostics bar
-// ---------------------------------------------------------------------------
+function checkDigitCopy(check: Gs1Check): string {
+  if (check.ok) return `Check digit ${check.actual} ✓`;
+  if (check.expected !== undefined) return `Check digit should be ${check.expected}`;
+  return "Needs 18 digits";
+}
 
-function DiagnosticsBar({
-  compiled,
-  compileError,
-  validation,
-  checks,
-  compileMs,
-}: {
-  compiled: CompiledLabelDsl | null;
-  compileError: string | null;
-  validation: ReturnType<typeof validateZpl> | null;
-  checks: ReturnType<typeof gs1Checks>;
-  compileMs: number;
-}) {
-  const errors = validation?.issues.filter((i) => i.severity === "error") ?? [];
-  const zplWarnings = validation?.issues.filter((i) => i.severity === "warning") ?? [];
-  const layoutWarnings = compiled?.warnings ?? [];
+/** Green when every GS1 barcode on the label passes, with the exact check digit; red with the reason when one doesn't. */
+function Gs1Badge({ checks, valid, compiled }: { checks: Gs1Check[]; valid: boolean; compiled: boolean }) {
+  if (!compiled) {
+    return (
+      <Badge tone="bad">
+        <CircleX className="size-3" aria-hidden />
+        Can't render this label
+      </Badge>
+    );
+  }
+  const failing = checks.find((c) => !c.ok);
+  if (failing) {
+    const kind = failing.kind === "Other" ? `AI (${failing.ai})` : failing.kind;
+    return (
+      <Badge tone="bad" title={failing.error}>
+        <CircleX className="size-3" aria-hidden />
+        <span className="num">
+          GS1-128 Invalid · {kind} {failing.expected !== undefined ? `check digit is ${failing.actual}, should be ${failing.expected}` : (failing.error ?? "is malformed")}
+        </span>
+      </Badge>
+    );
+  }
+  if (!valid) {
+    return (
+      <Badge tone="bad">
+        <CircleX className="size-3" aria-hidden />
+        ZPL has errors
+      </Badge>
+    );
+  }
+  if (checks.length === 0) return <Badge>No GS1 barcode on this label</Badge>;
+  const withDigit = checks.find((c) => c.expected !== undefined) ?? checks[0]!;
   return (
-    <div className="border-t border-ink-700 bg-ink-850">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5 text-[11.5px]">
-        {checks.length === 0 && <span className="text-fg-subtle">No GS1-128 symbols on this label</span>}
-        {checks.map((c, i) => (
-          <span key={`${c.path}-${i}`} className={cx("flex items-center gap-1.5", c.ok ? "text-ok" : "text-bad")} title={c.error ?? `${c.path} · ${c.data}`}>
-            {c.ok ? <CircleCheck className="size-3.5" /> : <CircleX className="size-3.5" />}
-            <span className="font-medium">{c.kind === "Other" ? `AI (${c.ai})` : c.kind}</span>
-            {c.expected !== undefined ? (
-              <span className="font-mono text-[11px]">
-                {c.ok ? `Mod-10 check ${c.actual}` : `check ${c.actual} ≠ ${c.expected}`}
-              </span>
-            ) : (
-              <span className="font-mono text-[11px]">{c.ok ? c.value : (c.error ?? "invalid")}</span>
-            )}
-          </span>
-        ))}
-        <span className="h-3.5 w-px bg-ink-600" />
-        {validation ? (
-          <span className={cx("flex items-center gap-1.5", validation.valid ? "text-ok" : "text-bad")}>
-            {validation.valid ? <CircleCheck className="size-3.5" /> : <CircleX className="size-3.5" />}
-            <span className="font-mono">validateZpl</span>
-            <span>{validation.valid ? "valid" : `${errors.length} error${errors.length === 1 ? "" : "s"}`}</span>
-          </span>
-        ) : (
-          <span className="flex items-center gap-1.5 text-bad">
-            <CircleX className="size-3.5" /> compile failed
-          </span>
+    <Badge tone="ok" title={checks.map((c) => `${c.kind === "Other" ? `AI (${c.ai})` : c.kind}: ${c.value ?? c.data}`).join("\n")}>
+      <CircleCheck className="size-3" aria-hidden />
+      <span className="num">
+        GS1-128 Valid{withDigit.expected !== undefined ? ` · ${withDigit.kind} check digit ${withDigit.actual} ✓` : ""}
+      </span>
+    </Badge>
+  );
+}
+
+/** A crisp white 4×6 thermal label lying on a soft dot-grid stage. */
+function LabelStage({ svg, widthIn, heightIn, stale }: { svg: string | null; widthIn: number; heightIn: number; stale: boolean }) {
+  return (
+    <div className="dot-grid px-6 py-8">
+      <div className="relative mx-auto w-full max-w-[340px]" style={{ aspectRatio: `${widthIn} / ${heightIn}` }}>
+        <div className="absolute inset-0 rounded-[5px] bg-white shadow-[0_0_0_1px_oklch(0.19_0.012_255/0.1),0_1px_2px_oklch(0.19_0.012_255/0.08),0_14px_32px_-12px_oklch(0.19_0.012_255/0.28)]" />
+        {svg && (
+          <div
+            role="img"
+            aria-label={`Label preview, ${widthIn} by ${heightIn} inches`}
+            className={cx("absolute inset-0 overflow-hidden rounded-[5px] [&>svg]:block [&>svg]:h-full [&>svg]:w-full", stale && "opacity-30")}
+            // The SVG is produced by our own compiler from escaped text; it never contains script.
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
         )}
-        {compiled && (
-          <span className="font-mono text-[11px] text-fg-subtle num">
-            {compiled.fieldCount} fields · {compiled.barcodeCount} symbols · {compileMs.toFixed(1)} ms
-          </span>
-        )}
-        {(layoutWarnings.length > 0 || zplWarnings.length > 0) && (
-          <span className="flex items-center gap-1 text-warn" title={[...layoutWarnings.map((w) => `${w.code} at ${w.path}: ${w.message}`), ...zplWarnings.map((w) => w.message)].join("\n")}>
-            <TriangleAlert className="size-3.5" />
-            {layoutWarnings.length + zplWarnings.length} warning{layoutWarnings.length + zplWarnings.length === 1 ? "" : "s"}
-          </span>
+        {stale && (
+          <div className="absolute inset-x-5 top-1/2 -translate-y-1/2 rounded-md bg-surface px-3 py-2 text-center text-sm text-bad-ink shadow-pop">Showing the last version that worked. Fix the problems below to update it.</div>
         )}
       </div>
-      {(compileError || errors.length > 0 || layoutWarnings.length > 0) && (
-        <ul className="space-y-1 border-t border-ink-700 px-4 py-2 font-mono text-[11px] leading-relaxed">
-          {compileError && <li className="text-bad">{compileError}</li>}
-          {errors.map((e, i) => (
-            <li key={`e${i}`} className="text-bad">
-              {e.code}: {e.message}
-            </li>
-          ))}
-          {layoutWarnings.slice(0, 4).map((w, i) => (
-            <li key={`w${i}`} className="text-warn">
-              {w.code} · {w.path} · {w.message}
-            </li>
-          ))}
-        </ul>
-      )}
     </div>
   );
 }

@@ -1,11 +1,11 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import type { PrinterCapabilities, PrinterRecord, ScaleReading } from "@spoolgrid/protocol";
-import { Check, ChevronLeft, ChevronRight, CircleCheck, CloudCog, Monitor, Palette, Plus, PlugZap, RefreshCw, Scale, ShieldAlert, ShieldCheck, Terminal, Wifi, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, CircleCheck, CloudCog, Monitor, Palette, Plus, RefreshCw, Scale, ShieldAlert, ShieldCheck, Terminal, Wifi, X } from "lucide-react";
 import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, RELAY_WS, STATION_ID } from "../config";
 import type { ControlPlaneView } from "../hooks/useControlPlane";
-import { describeError } from "../lib/api";
+import { explainError } from "../lib/api";
 import { control, controlEnrollCommand, isControlOffline, type PairingStatus } from "../lib/controlApi";
-import { TIER_META, protocolLabel, tierForCapabilities, transportLabel } from "../lib/format";
+import { TIER_META, documentName, protocolLabel, tierForCapabilities, transportLabel } from "../lib/format";
 import {
   PAIRING_CODE_TTL_MS,
   embedSnippet,
@@ -20,28 +20,28 @@ import {
 } from "../lib/setup";
 import { Dialog } from "./Dialog";
 import { useToast } from "./Toaster";
-import { Button, Chip, CopyButton, Label, Pill, cx } from "./ui";
+import { Badge, Button, Card, Code, CopyButton, Label, Status, Tag, cx, inputClass } from "./ui";
 
 const METHODS: Array<{ id: InstallMethod; title: string; blurb: string; icon: ReactNode; tag: string }> = [
   {
     id: "windows_msi",
     title: "Windows · Silent MSI / Intune",
     blurb: "One MSI with a pairing code baked into the command line. Push it to every packing-bench PC from Intune, SCCM or GPO.",
-    icon: <Monitor className="size-4" />,
+    icon: <Monitor className="size-4" aria-hidden />,
     tag: "Most 3PLs",
   },
   {
     id: "cli",
     title: "macOS / Linux CLI",
     blurb: "Single static binary, runs as a launchd / systemd service. Good for Raspberry Pi print servers and Mac benches.",
-    icon: <Terminal className="size-4" />,
+    icon: <Terminal className="size-4" aria-hidden />,
     tag: "Headless",
   },
   {
     id: "zebra_weblink",
     title: "Zero-PC · Zebra Link-OS WebLink",
     blurb: "The Zebra dials the relay itself over WSS. No PC, no driver, no agent. Supports device-verified ~HS readback.",
-    icon: <Wifi className="size-4" />,
+    icon: <Wifi className="size-4" aria-hidden />,
     tag: "No PC",
   },
 ];
@@ -55,7 +55,7 @@ const ROLE_CATALOG = [
   "parcel_weight",
 ] as const;
 
-const ACCENTS = ["#3fb950", "#5aa7f0", "#7c5cff", "#f07c3c", "#e6e8eb"];
+const ACCENTS = ["#4f46e5", "#0f766e", "#2563eb", "#d97706", "#18181b"];
 
 interface DetectedDevice {
   id: string;
@@ -131,6 +131,10 @@ function detectedFromFleet(printers: PrinterRecord[], scale: ScaleReading | null
   return devices;
 }
 
+function roleLabel(role: string): string {
+  return role === "parcel_weight" ? "Parcel Weight" : documentName(role);
+}
+
 export function PrinterSetupModal({
   open,
   onClose,
@@ -153,11 +157,11 @@ export function PrinterSetupModal({
   const [pairing, setPairing] = useState<PairingSession>(localSession);
   const [live, setLive] = useState<LivePairing>(INITIAL_LIVE);
   const [brandName, setBrandName] = useState("Acme WMS");
-  const [accentInput, setAccentInput] = useState("#7c5cff");
+  const [accentInput, setAccentInput] = useState("#4f46e5");
   const [poweredBy, setPoweredBy] = useState(true);
   const [devices, setDevices] = useState<DetectedDevice[]>([]);
 
-  const accent = normalizeHex(accentInput) ?? "#7c5cff";
+  const accent = normalizeHex(accentInput) ?? "#4f46e5";
   const onAccent = readableTextOn(accent);
   const liveFleet = printers.length > 0;
 
@@ -178,9 +182,9 @@ export function PrinterSetupModal({
         const res = await control.getPairingCode(pairing.code);
         if (cancelled) return;
         setLive({ status: res.status, agentId: res.claimed_agent_id ?? null, lastPollMs: Date.now(), pollError: null });
-        if (res.status === "claimed") toast.success(`Paired with ${res.claimed_agent_id ?? "agent"}!`, `${pairing.code} claimed · ${LOCATION_ID} / ${STATION_ID}`);
+        if (res.status === "claimed") toast.success(`Paired with ${res.claimed_agent_id ?? "agent"}`, `${pairing.code} claimed for ${LOCATION_ID} / ${STATION_ID}.`);
       } catch (err) {
-        if (!cancelled) setLive((l) => ({ ...l, lastPollMs: Date.now(), pollError: describeError(err) }));
+        if (!cancelled) setLive((l) => ({ ...l, lastPollMs: Date.now(), pollError: explainError(err) }));
       }
     };
     void poll();
@@ -196,15 +200,15 @@ export function PrinterSetupModal({
       const res = await control.createPairingCode({ location_id: LOCATION_ID, station_id: STATION_ID, location_hint: LOCATION_HINT });
       setPairing({ code: res.code, expiresAtMs: res.expires_at_ms, source: "live", enrollCommand: res.enroll_command });
       setLive(INITIAL_LIVE);
-      toast.success(`Live pairing code ${res.code}`, "Registered on the Control Plane · single use · 10 min");
+      toast.success(`Live pairing code ${res.code}`, "Single use · expires in 10 minutes.");
     } catch (err) {
       setPairing(localSession());
       setLive(INITIAL_LIVE);
       if (isControlOffline(err)) {
-        toast.info("Control Plane offline: using a local preview code", `Start workers/control (${CONTROL_HTTP}) for live pairing.`);
+        toast.info("Control plane offline — using a local preview code", `Start workers/control (${CONTROL_HTTP}) for live pairing.`);
         void controlPlane?.recheck();
       } else {
-        toast.error("Could not create a live pairing code", describeError(err));
+        toast.error("Couldn't create a live pairing code", explainError(err));
       }
     }
   };
@@ -217,8 +221,7 @@ export function PrinterSetupModal({
 
   useEffect(() => {
     if (open && step === 3) setDevices(liveFleet ? detectedFromFleet(printers, scale) : demoHardware());
-    // Deliberately keyed on step only: re-detect when entering step 3, not on every telemetry tick
-    // (that would wipe the operator's role edits).
+    // Deliberately keyed on step only so role edits survive telemetry ticks.
   }, [open, step]);
 
   const isLive = pairing.source === "live";
@@ -231,7 +234,6 @@ export function PrinterSetupModal({
   const wssUrl = weblinkUrl(RELAY_WS, target);
 
   const brandStyle = { "--brand": accent, "--on-brand": onAccent } as CSSProperties;
-  // Inline style beats the Button variant's own background/text classes.
   const primaryStyle: CSSProperties = { background: accent, color: onAccent };
 
   const setRoles = (id: string, update: (roles: string[]) => string[]) => setDevices((prev) => prev.map((d) => (d.id === id ? { ...d, roles: update(d.roles) } : d)));
@@ -240,17 +242,16 @@ export function PrinterSetupModal({
     <Dialog
       open={open}
       onClose={onClose}
-      icon={<PlugZap className="size-4" />}
-      title="Connect Printer · White-Label Setup"
-      subtitle="Preview of the embeddable <PrinterSetup /> flow SaaS integrators drop into their own product"
-      className="max-w-[1080px]"
+      title="Add a printer"
+      subtitle="Pair a packing bench or Zebra Link-OS printer, or preview the embeddable white-label setup widget."
+      className="max-w-[1040px]"
       style={brandStyle}
       footer={
         <>
-          <span className="text-[11px] text-fg-subtle">
+          <span className="text-xs text-muted">
             {isLive
-              ? `Live: ${pairing.code} is registered on the Control Plane (${CONTROL_HTTP}) and can be claimed once by spoolgrid-agent.`
-              : "Local preview: this code was generated in your browser and is not registered. Use “Generate Live Pairing Code” with workers/control running."}
+              ? `Live code ${pairing.code} is registered on ${CONTROL_HTTP} and can be claimed once by spoolgrid-agent.`
+              : "Preview code generated in this browser. Click “Generate live pairing code” on Step 2 to register a real code."}
           </span>
           <Button size="sm" variant="ghost" onClick={onClose}>
             Close
@@ -258,27 +259,27 @@ export function PrinterSetupModal({
         </>
       }
     >
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_290px]">
         {/* ---------------- Embedded widget preview ---------------- */}
-        <section className="overflow-hidden rounded-xl border border-ink-600 bg-ink-850" aria-label={`${brandName} printer setup preview`}>
-          <header className="flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-3">
+        <section className="flex flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-[0_1px_2px_oklch(0.19_0.012_255/0.05)]" aria-label={`${brandName} printer setup preview`}>
+          <header className="flex items-center justify-between gap-3 border-b border-line bg-canvas px-4 py-3">
             <div className="flex items-center gap-2.5">
-              <span className="flex size-7 items-center justify-center rounded-md text-[12px] font-bold" style={{ background: accent, color: onAccent }}>
+              <span className="flex size-7 items-center justify-center rounded-md text-xs font-semibold" style={{ background: accent, color: onAccent }}>
                 {(brandName.trim()[0] ?? "A").toUpperCase()}
               </span>
               <div className="leading-tight">
-                <div className="text-[13px] font-semibold text-fg">{brandName.trim() || "Your Brand"}</div>
-                <div className="text-[11px] text-fg-subtle">Connect a printer to your warehouse</div>
+                <div className="text-sm font-semibold text-ink">{brandName.trim() || "Your Brand"}</div>
+                <div className="text-2xs text-muted">Connect a printer to your warehouse</div>
               </div>
             </div>
             <Stepper step={step} accent={accent} onAccent={onAccent} />
           </header>
 
-          <div className="min-h-[360px] p-4">
+          <div className="min-h-[360px] flex-1 p-5">
             {step === 1 && (
               <div>
                 <Label>Step 1 · How will this bench connect?</Label>
-                <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
                   {METHODS.map((m) => {
                     const active = m.id === method;
                     return (
@@ -288,16 +289,16 @@ export function PrinterSetupModal({
                         aria-pressed={active}
                         onClick={() => setMethod(m.id)}
                         className={cx(
-                          "flex h-full flex-col rounded-lg border p-3 text-left transition-colors",
-                          active ? "border-[var(--brand)] bg-ink-800" : "border-ink-700 bg-ink-900 hover:border-ink-500",
+                          "flex h-full flex-col rounded-lg border p-3.5 text-left transition-colors",
+                          active ? "border-[var(--brand)] bg-tint/70 shadow-[inset_0_0_0_1px_var(--brand)]" : "border-line bg-surface hover:border-line-strong hover:bg-tint/40",
                         )}
                       >
                         <div className="flex items-center justify-between">
-                          <span className={active ? "text-[var(--brand)]" : "text-fg-subtle"}>{m.icon}</span>
-                          <Chip>{m.tag}</Chip>
+                          <span className={active ? "text-[var(--brand)]" : "text-muted"}>{m.icon}</span>
+                          <Tag>{m.tag}</Tag>
                         </div>
-                        <div className="mt-2.5 text-[13px] font-medium text-fg">{m.title}</div>
-                        <p className="mt-1 text-xs leading-relaxed text-fg-subtle">{m.blurb}</p>
+                        <div className="mt-2.5 text-sm font-semibold text-ink">{m.title}</div>
+                        <p className="mt-1 text-xs leading-relaxed text-muted">{m.blurb}</p>
                       </button>
                     );
                   })}
@@ -311,46 +312,47 @@ export function PrinterSetupModal({
                   <Label>Step 2 · Pair with this code</Label>
                   <div className="flex items-center gap-2">
                     {isLive ? (
-                      <Pill tone="ok" dot pulse={!paired} title={`Registered on ${CONTROL_HTTP}; claimable by spoolgrid-agent`}>
-                        Live Control Plane
-                      </Pill>
+                      <Badge tone="ok" title={`Registered on ${CONTROL_HTTP}; claimable by spoolgrid-agent`}>
+                        Live pairing code
+                      </Badge>
                     ) : (
-                      <Pill tone="neutral" title={controlOnline ? "Browser-generated preview code; not registered anywhere" : `Control Plane not reachable at ${CONTROL_HTTP}`}>
-                        Local Preview
-                      </Pill>
+                      <Badge tone="neutral" title={controlOnline ? "Browser-generated preview code; not registered anywhere" : `Control Plane not reachable at ${CONTROL_HTTP}`}>
+                        Local preview
+                      </Badge>
                     )}
                     <Button
-                      size="xs"
+                      size="sm"
                       variant={isLive ? "ghost" : "secondary"}
-                      icon={<CloudCog className="size-3" />}
+                      icon={<CloudCog className="size-3.5" aria-hidden />}
                       onClick={generateLiveCode}
                       title={controlOnline ? `POST ${CONTROL_HTTP}/v1/pairing-codes` : `Control Plane looks offline (${CONTROL_HTTP}); falls back to a local preview code`}
                     >
-                      {isLive ? "Regenerate live code" : "Generate Live Pairing Code"}
+                      {isLive ? "Regenerate live code" : "Generate live pairing code"}
                     </Button>
                   </div>
                 </div>
-                <div className={cx("mt-3 flex flex-wrap items-center gap-4 rounded-lg border bg-ink-900 px-4 py-3", paired ? "border-ok/50" : "border-ink-700")}>
-                  <div className="font-mono text-[30px] font-semibold tracking-[0.18em] text-fg num" aria-label={`Pairing code ${pairing.code.split("").join(" ")}`}>
+
+                <div className={cx("mt-3 flex flex-wrap items-center gap-4 rounded-lg border bg-tint px-4 py-3", paired ? "border-ok" : "border-line")}>
+                  <div className="num font-mono text-[28px] font-semibold tracking-[0.18em] text-ink" aria-label={`Pairing code ${pairing.code.split("").join(" ")}`}>
                     {pairing.code}
                   </div>
-                  <div className="text-xs text-fg-subtle">
+                  <div className="text-xs text-muted">
                     {paired ? (
-                      <span className="text-ok">Claimed · single use</span>
+                      <span className="font-medium text-ok-ink">Claimed · single use</span>
                     ) : expired ? (
-                      <span className="text-bad">Expired. Generate a new code.</span>
+                      <span className="font-medium text-bad-ink">Expired. Generate a new code.</span>
                     ) : (
                       <>
-                        Expires in <span className="font-mono text-fg-muted num">{formatCountdown(remaining)}</span> · single use
+                        Expires in <span className="num font-mono text-ink">{formatCountdown(remaining)}</span> · single use
                       </>
                     )}
                     <div className="mt-0.5">
-                      Binds to <span className="font-mono text-fg-muted">{LOCATION_ID}</span> / <span className="font-mono text-fg-muted">{STATION_ID}</span>
+                      Binds to <Code>{LOCATION_ID}</Code> / <Code>{STATION_ID}</Code>
                     </div>
                   </div>
                   <div className="ml-auto flex items-center gap-1">
                     <CopyButton value={pairing.code} label="Copy code" />
-                    <Button size="xs" variant="ghost" icon={<RefreshCw className="size-3" />} onClick={newCode}>
+                    <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" aria-hidden />} onClick={newCode}>
                       New code
                     </Button>
                   </div>
@@ -360,14 +362,14 @@ export function PrinterSetupModal({
                   <div className="mt-4 space-y-3">
                     <CommandBlock label="WebLink endpoint (Connection 1 URL)" value={wssUrl} />
                     <CommandBlock label="Or send this Zebra SGD command over USB / TCP 9100" value={weblinkSgdCommand(wssUrl)} />
-                    <p className="text-xs leading-relaxed text-fg-subtle">
-                      Link-OS printers (ZD421, ZT411, ZQ630…) reconnect on their own after power loss. Status comes back over the same socket, so these benches are <span className="text-ok">device verified</span> with no PC.
+                    <p className="text-xs leading-relaxed text-muted">
+                      Link-OS printers (ZD421, ZT411, ZQ630…) reconnect on their own after power loss. Status comes back over the same socket, so these benches stay <span className="font-medium text-ok-ink">verified on printer</span> with no PC.
                     </p>
                   </div>
                 ) : (
                   <div className="mt-4 space-y-3">
                     {isLive && method === "cli" ? (
-                      <CommandBlock label="Enroll the agent (claims the code on the Control Plane)" value={liveEnroll} />
+                      <CommandBlock label="Enroll the agent (claims this code on the Control Plane)" value={liveEnroll} />
                     ) : (
                       <CommandBlock
                         label={method === "windows_msi" ? "Silent install (run as admin, or paste into Intune → Win32 app → Install command)" : "Enroll the agent"}
@@ -375,7 +377,7 @@ export function PrinterSetupModal({
                       />
                     )}
                     {isLive && method === "windows_msi" && <CommandBlock label="Or enroll an existing install from an elevated shell" value={liveEnroll} />}
-                    <p className="text-xs leading-relaxed text-fg-subtle">
+                    <p className="text-xs leading-relaxed text-muted">
                       {method === "windows_msi"
                         ? "The MSI installs SpoolGrid Agent as a Windows service, enrolls with the pairing code on first start, then finds USB, WinSpool and network printers on its own."
                         : "Runs as a launchd / systemd service. Finds CUPS / IPP queues, raw TCP 9100 Zebras and USB HID scales."}
@@ -387,36 +389,34 @@ export function PrinterSetupModal({
                   <div
                     role="status"
                     aria-live="polite"
-                    className={cx("mt-4 flex items-center gap-2 rounded-md px-3 py-2 text-xs", paired ? "bg-ok-soft text-ok ring-1 ring-inset ring-ok/30" : "bg-ink-900 text-fg-muted")}
+                    className={cx("mt-4 flex items-center gap-2 rounded-md border px-3 py-2 text-xs", paired ? "border-ok/30 bg-ok-soft text-ok-ink" : "border-line bg-tint text-muted")}
                   >
                     {paired ? (
                       <>
-                        <CircleCheck className="size-4" />
-                        <span className="font-semibold">Paired with {live.agentId ?? "agent"}!</span>
-                        <span className="text-ok/80">Agent key minted and pushed to edge KV.</span>
+                        <CircleCheck className="size-4 shrink-0" aria-hidden />
+                        <span className="font-semibold">Paired with {live.agentId ?? "agent"}</span>
+                        <span>· Agent key minted and synced to edge KV.</span>
                       </>
                     ) : expired ? (
-                      <span className="text-bad">Code expired before an agent claimed it.</span>
+                      <span className="font-medium text-bad-ink">Code expired before an agent claimed it.</span>
                     ) : (
                       <>
-                        <span className="relative inline-flex size-2">
-                          <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: accent }} />
+                        <span className="relative inline-flex size-2 shrink-0">
+                          <span className="absolute inline-flex size-full animate-ping rounded-full opacity-50" style={{ background: accent }} />
                           <span className="relative inline-flex size-2 rounded-full" style={{ background: accent }} />
                         </span>
-                        Waiting for spoolgrid-agent…
-                        <span className="ml-auto font-mono text-[10.5px] text-fg-subtle">
-                          {live.pollError ? <span className="text-warn">poll failed: {live.pollError}</span> : live.lastPollMs ? `polled ${Math.max(0, Math.round((now - live.lastPollMs) / 1000))}s ago · every 2s` : "polling…"}
+                        <span className="text-ink">Waiting for spoolgrid-agent…</span>
+                        <span className="num ml-auto font-mono text-2xs text-subtle">
+                          {live.pollError ? <span className="text-warn-ink">poll failed: {live.pollError}</span> : live.lastPollMs ? `polled ${Math.max(0, Math.round((now - live.lastPollMs) / 1000))}s ago · every 2s` : "polling…"}
                         </span>
                       </>
                     )}
                   </div>
                 ) : (
-                  <div className="mt-4 flex items-center gap-2 rounded-md bg-ink-900 px-3 py-2 text-xs text-fg-muted">
-                    <span className="relative inline-flex size-2">
-                      <span className="absolute inline-flex size-full animate-ping rounded-full opacity-60" style={{ background: accent }} />
-                      <span className="relative inline-flex size-2 rounded-full" style={{ background: accent }} />
-                    </span>
-                    {liveFleet ? `Agent handshake received: ${printers.length} printer(s) reported.` : "Waiting for the agent handshake…"}
+                  <div className="mt-4 flex items-center gap-2 rounded-md border border-line bg-tint px-3 py-2 text-xs text-muted">
+                    <Status tone={liveFleet ? "ok" : "info"} className="text-xs">
+                      {liveFleet ? `Agent connected — ${printers.length} printer${printers.length === 1 ? "" : "s"} detected.` : "Waiting for the bench agent handshake…"}
+                    </Status>
                   </div>
                 )}
               </div>
@@ -426,35 +426,35 @@ export function PrinterSetupModal({
               <div>
                 <div className="flex items-center justify-between">
                   <Label>Step 3 · Map detected hardware to roles</Label>
-                  <span className="text-[11px] text-fg-subtle">{liveFleet ? "From your live fleet" : "Demo detection"}</span>
+                  <span className="text-xs text-subtle">{liveFleet ? "From your connected bench" : "Sample detection"}</span>
                 </div>
-                <div className="mt-3 overflow-x-auto rounded-lg border border-ink-700">
+                <div className="mt-3 overflow-x-auto rounded-lg border border-line">
                   <table className="w-full text-left text-xs">
-                    <thead className="bg-ink-900 text-[10.5px] uppercase tracking-[0.08em] text-fg-subtle">
+                    <thead className="border-b border-line bg-tint text-2xs font-medium text-muted">
                       <tr>
-                        <th className="px-3 py-2 font-medium">Device</th>
-                        <th className="px-3 py-2 font-medium">Connection</th>
-                        <th className="px-3 py-2 font-medium">Roles</th>
+                        <th className="px-3 py-2">Device</th>
+                        <th className="px-3 py-2">Connection</th>
+                        <th className="px-3 py-2">Assigned roles</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-ink-700">
+                    <tbody className="divide-y divide-line bg-surface">
                       {devices.map((d) => (
                         <tr key={d.id} className="align-top">
                           <td className="px-3 py-2.5">
-                            <div className="flex items-center gap-1.5 font-medium text-fg">
-                              {d.kind === "scale" && <Scale className="size-3.5 text-fg-subtle" />}
+                            <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                              {d.kind === "scale" && <Scale className="size-3.5 text-subtle" aria-hidden />}
                               {d.name}
                             </div>
-                            <div className="mt-0.5 font-mono text-[10.5px] text-fg-subtle">{d.model}</div>
+                            <div className="mt-0.5 font-mono text-2xs text-subtle">{d.model}</div>
                           </td>
                           <td className="px-3 py-2.5">
-                            <div className="whitespace-nowrap font-mono text-[11px] text-fg-muted">
+                            <div className="whitespace-nowrap font-mono text-xs text-muted">
                               {d.connection}
                               {d.dpi ? <span className="num"> · {d.dpi} DPI</span> : null}
                             </div>
                             {d.tier && (
-                              <div className={cx("mt-1 flex items-center gap-1 text-[11px]", d.tier === "device_verified" ? "text-ok" : "text-warn")} title={TIER_META[d.tier].hint}>
-                                {d.tier === "device_verified" ? <ShieldCheck className="size-3" /> : <ShieldAlert className="size-3" />}
+                              <div className={cx("mt-1 flex items-center gap-1 text-2xs", d.tier === "device_verified" ? "text-ok-ink" : "text-warn-ink")} title={TIER_META[d.tier].hint}>
+                                {d.tier === "device_verified" ? <ShieldCheck className="size-3.5" aria-hidden /> : <ShieldAlert className="size-3.5" aria-hidden />}
                                 {TIER_META[d.tier].label}
                               </div>
                             )}
@@ -472,23 +472,23 @@ export function PrinterSetupModal({
                     </tbody>
                   </table>
                 </div>
-                <p className="mt-2.5 text-[11px] leading-relaxed text-fg-subtle">
-                  Your app prints to <span className="font-mono text-fg-muted">role: "shipping_label_4x6"</span>, never to a printer name. Swap hardware on the bench without changing any code.
+                <p className="mt-2.5 text-xs leading-relaxed text-muted">
+                  Your software prints to <Code>role: &quot;shipping_label_4x6&quot;</Code>, never a hardcoded printer name — so swapping hardware on a bench needs zero code changes.
                 </p>
               </div>
             )}
           </div>
 
-          <footer className="flex items-center justify-between border-t border-ink-700 px-4 py-3">
-            <Button size="sm" variant="ghost" icon={<ChevronLeft className="size-3.5" />} disabled={step === 1} onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2) : s))}>
+          <footer className="flex items-center justify-between border-t border-line bg-canvas px-4 py-3">
+            <Button size="sm" variant="ghost" icon={<ChevronLeft className="size-3.5" aria-hidden />} disabled={step === 1} onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2) : s))}>
               Back
             </Button>
             <div className="flex items-center gap-3">
-              {poweredBy && <span className="text-[10.5px] text-fg-faint">Powered by SpoolGrid</span>}
+              {poweredBy && <span className="text-2xs text-subtle">Powered by SpoolGrid</span>}
               {step < 3 ? (
                 <Button size="sm" variant="ghost" className="hover:opacity-90" style={primaryStyle} disabled={step === 2 && expired} onClick={() => setStep((s) => (s < 3 ? ((s + 1) as 2 | 3) : s))}>
-                  {step === 1 ? "Continue" : "I've run it: detect hardware"}
-                  <ChevronRight className="size-3.5" />
+                  {step === 1 ? "Continue" : "Detect hardware"}
+                  <ChevronRight className="size-3.5" aria-hidden />
                 </Button>
               ) : (
                 <Button
@@ -496,9 +496,9 @@ export function PrinterSetupModal({
                   variant="ghost"
                   className="hover:opacity-90"
                   style={primaryStyle}
-                  icon={<Check className="size-3.5" />}
+                  icon={<Check className="size-3.5" aria-hidden />}
                   onClick={() => {
-                    toast.success("Role mapping saved (preview)", `${devices.length} device(s) mapped. Nothing was changed on the relay.`);
+                    toast.success("Role mapping saved (preview)", `${devices.length} devices mapped. Live relay configuration was not changed.`);
                     onClose();
                   }}
                 >
@@ -511,20 +511,15 @@ export function PrinterSetupModal({
 
         {/* ---------------- White-label controls ---------------- */}
         <aside className="space-y-4">
-          <div className="rounded-lg border border-ink-700 bg-ink-850 p-3">
+          <Card className="p-4">
             <Label className="flex items-center gap-1.5">
-              <Palette className="size-3.5" /> White-label
+              <Palette className="size-3.5 text-subtle" aria-hidden /> White-label preview
             </Label>
-            <label className="mt-3 block text-[11.5px] text-fg-muted">
+            <label className="mt-3 block text-xs text-muted">
               Brand name
-              <input
-                value={brandName}
-                maxLength={32}
-                onChange={(e) => setBrandName(e.target.value)}
-                className="mt-1 h-8 w-full rounded-md border border-ink-600 bg-ink-900 px-2 text-[13px] text-fg outline-none focus:border-ink-500"
-              />
+              <input value={brandName} maxLength={32} onChange={(e) => setBrandName(e.target.value)} className={cx(inputClass, "mt-1")} />
             </label>
-            <div className="mt-3 text-[11.5px] text-fg-muted">Accent colour</div>
+            <div className="mt-3 text-xs text-muted">Accent colour</div>
             <div className="mt-1.5 flex items-center gap-1.5">
               {ACCENTS.map((c) => (
                 <button
@@ -533,33 +528,35 @@ export function PrinterSetupModal({
                   aria-label={`Accent ${c}`}
                   aria-pressed={accent === c}
                   onClick={() => setAccentInput(c)}
-                  className={cx("size-6 rounded-full ring-2 ring-offset-2 ring-offset-ink-850", accent === c ? "ring-fg" : "ring-transparent")}
+                  className={cx("size-6 rounded-full ring-2 ring-offset-2 ring-offset-surface", accent === c ? "ring-ink" : "ring-transparent")}
                   style={{ background: c }}
                 />
               ))}
-              <input
-                aria-label="Custom accent hex"
-                value={accentInput}
-                onChange={(e) => setAccentInput(e.target.value)}
-                className={cx("ml-1 h-7 w-[84px] rounded-md border bg-ink-900 px-2 font-mono text-[11px] text-fg outline-none", normalizeHex(accentInput) ? "border-ink-600" : "border-bad/60")}
-              />
+              <div className="ml-1 w-[82px] shrink-0">
+                <input
+                  aria-label="Custom accent hex"
+                  value={accentInput}
+                  onChange={(e) => setAccentInput(e.target.value)}
+                  className={cx(inputClass, "h-7 px-2 font-mono text-2xs", !normalizeHex(accentInput) && "border-bad focus:border-bad")}
+                />
+              </div>
             </div>
-            <label className="mt-3 flex cursor-pointer items-center justify-between text-[11.5px] text-fg-muted">
-              Show "Powered by SpoolGrid"
+            <label className="mt-3 flex cursor-pointer items-center justify-between text-xs text-muted">
+              Show “Powered by SpoolGrid”
               <input type="checkbox" checked={poweredBy} onChange={(e) => setPoweredBy(e.target.checked)} className="accent-[var(--brand)]" />
             </label>
-          </div>
+          </Card>
 
-          <div className="rounded-lg border border-ink-700 bg-ink-850 p-3">
+          <Card className="p-4">
             <div className="flex items-center justify-between">
-              <Label>Embed it</Label>
+              <Label>Embed in your app</Label>
               <CopyButton value={embedSnippet({ brandName, accentColor: accent, locationId: LOCATION_ID, methods: METHODS.map((m) => m.id), poweredBy })} />
             </div>
-            <pre className="mt-2 max-h-[220px] overflow-auto rounded bg-ink-950 p-2.5 font-mono text-[10.5px] leading-relaxed text-fg-muted">
+            <pre className="mt-2 max-h-[210px] overflow-auto rounded-md border border-line bg-tint p-2.5 font-mono text-2xs leading-relaxed text-ink">
               {embedSnippet({ brandName, accentColor: accent, locationId: LOCATION_ID, methods: METHODS.map((m) => m.id), poweredBy })}
             </pre>
-            <p className="mt-2 text-[11px] leading-relaxed text-fg-subtle">Mint a short-lived setup session on your backend. Your SpoolGrid API key never reaches the browser.</p>
-          </div>
+            <p className="mt-2 text-2xs leading-relaxed text-muted">Mint a short-lived setup session on your backend so your SpoolGrid API key never reaches the browser.</p>
+          </Card>
         </aside>
       </div>
     </Dialog>
@@ -577,13 +574,13 @@ function Stepper({ step, accent, onAccent }: { step: 1 | 2 | 3; accent: string; 
         return (
           <li key={label} className="flex items-center gap-1.5" aria-current={current ? "step" : undefined}>
             <span
-              className={cx("flex size-5 items-center justify-center rounded-full font-mono text-[10px] font-semibold", !(done || current) && "bg-ink-750 text-fg-subtle ring-1 ring-inset ring-ink-600")}
+              className={cx("flex size-5 items-center justify-center rounded-full font-mono text-2xs font-semibold", !(done || current) && "border border-line-strong bg-surface text-subtle")}
               style={done || current ? { background: accent, color: onAccent } : undefined}
             >
-              {done ? <Check className="size-3" /> : n}
+              {done ? <Check className="size-3" aria-hidden /> : n}
             </span>
-            <span className={cx("hidden text-[11px] sm:inline", current ? "text-fg" : "text-fg-subtle")}>{label}</span>
-            {n < 3 && <span className="mx-0.5 h-px w-3 bg-ink-600" />}
+            <span className={cx("hidden text-xs sm:inline", current ? "font-medium text-ink" : "text-muted")}>{label}</span>
+            {n < 3 && <span className="mx-0.5 h-px w-3 bg-line-strong" />}
           </li>
         );
       })}
@@ -594,11 +591,11 @@ function Stepper({ step, accent, onAccent }: { step: 1 | 2 | 3; accent: string; 
 function CommandBlock({ label, value }: { label: string; value: string }) {
   return (
     <div>
-      <div className="flex items-center justify-between">
-        <span className="text-[11px] text-fg-subtle">{label}</span>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-muted">{label}</span>
         <CopyButton value={value} />
       </div>
-      <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-ink-700 bg-ink-950 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-fg">{value}</pre>
+      <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-line bg-tint px-3 py-2 font-mono text-xs leading-5 text-ink">{value}</pre>
     </div>
   );
 }
@@ -606,20 +603,20 @@ function CommandBlock({ label, value }: { label: string; value: string }) {
 function RoleEditor({ roles, kind, onRemove, onAdd }: { roles: string[]; kind: "printer" | "scale"; onRemove: (role: string) => void; onAdd: (role: string) => void }) {
   const options = ROLE_CATALOG.filter((r) => (kind === "scale" ? r === "parcel_weight" : r !== "parcel_weight")).filter((r) => !roles.includes(r));
   return (
-    <div className="flex flex-wrap items-center gap-1">
-      {roles.length === 0 && <span className="text-[11px] text-warn">Unassigned</span>}
+    <div className="flex flex-wrap items-center gap-1.5">
+      {roles.length === 0 && <span className="text-xs text-warn-ink">Unassigned</span>}
       {roles.map((r) => (
-        <span key={r} className="inline-flex h-6 items-center gap-1 rounded-[5px] bg-[color-mix(in_srgb,var(--brand)_14%,transparent)] pl-1.5 pr-0.5 font-mono text-[10.5px] text-fg ring-1 ring-inset ring-[color-mix(in_srgb,var(--brand)_45%,transparent)]">
-          {r}
-          <button type="button" aria-label={`Remove ${r}`} className="rounded p-0.5 text-fg-subtle hover:text-fg" onClick={() => onRemove(r)}>
-            <X className="size-3" />
+        <span key={r} title={r} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-strong bg-tint pl-2 pr-1 text-2xs font-medium text-ink">
+          {roleLabel(r)}
+          <button type="button" aria-label={`Remove ${roleLabel(r)}`} className="rounded p-0.5 text-subtle hover:bg-tint-strong hover:text-ink" onClick={() => onRemove(r)}>
+            <X className="size-3" aria-hidden />
           </button>
         </span>
       ))}
       {options.length > 0 && (
-        <label className="relative inline-flex h-6 items-center gap-0.5 rounded-[5px] border border-dashed border-ink-600 px-1.5 text-[10.5px] text-fg-subtle hover:text-fg">
-          <Plus className="size-3" />
-          role
+        <label className="relative inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-md border border-dashed border-line-strong px-2 text-2xs font-medium text-muted hover:border-ink hover:text-ink">
+          <Plus className="size-3" aria-hidden />
+          Add role
           <select
             aria-label="Add role"
             value=""
@@ -631,7 +628,7 @@ function RoleEditor({ roles, kind, onRemove, onAdd }: { roles: string[]; kind: "
             <option value="">Add role…</option>
             {options.map((r) => (
               <option key={r} value={r}>
-                {r}
+                {roleLabel(r)} ({r})
               </option>
             ))}
           </select>

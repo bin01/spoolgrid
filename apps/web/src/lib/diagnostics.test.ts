@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PrinterHealthStatusSchema, type JobRecord, type PrinterRecord } from "@spoolgrid/protocol";
-import { wireCommandFor } from "../components/DiagnosticsModal";
+import { wireCommandFor } from "../components/PrinterDrawer";
 import {
   RECENT_FAULT_WINDOW_MS,
   activeFlags,

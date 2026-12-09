@@ -1,191 +1,197 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Building2, Code2, LayoutGrid, ScanBarcode, Tag } from "lucide-react";
-import { ApiPlayground } from "./components/ApiPlayground";
-import { DiagnosticsModal } from "./components/DiagnosticsModal";
-import { FleetGrid } from "./components/FleetGrid";
-import { Header } from "./components/Header";
-import { HoldBanner } from "./components/HoldBanner";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import type { DeveloperSection } from "./components/Developers";
+import { TopBar, type ViewId } from "./components/Header";
 import { JobDrawer } from "./components/JobDrawer";
-import { JobTable } from "./components/JobTable";
+import type { LabelsMode } from "./components/Labels";
+import { Overview } from "./components/Overview";
+import { PrinterDrawer } from "./components/PrinterDrawer";
 import { PrinterSetupModal } from "./components/PrinterSetupModal";
-import { QuickDispatch } from "./components/QuickDispatch";
 import { ToastProvider } from "./components/Toaster";
-import { ZplValidator } from "./components/ZplValidator";
-import { cx } from "./components/ui";
 import { useControlPlane } from "./hooks/useControlPlane";
 import { useNow } from "./hooks/useNow";
 import { useOperatorActions } from "./hooks/useOperatorActions";
 import { useRelay } from "./hooks/useRelay";
-import { isHeld, printersFromSim } from "./lib/format";
+import { isHeld } from "./lib/format";
 
-// Code-split the Control Plane tabs: the packing floor loads without the label compiler.
-const LabelStudio = lazy(() => import("./components/LabelStudio").then((m) => ({ default: m.LabelStudio })));
-const TenantAdmin = lazy(() => import("./components/TenantAdmin").then((m) => ({ default: m.TenantAdmin })));
+// Code-split Labels (WASM compiler) and Developers so the Overview floor stays fast.
+const Labels = lazy(() => import("./components/Labels").then((m) => ({ default: m.Labels })));
+const Developers = lazy(() => import("./components/Developers").then((m) => ({ default: m.Developers })));
 
-function TabFallback() {
-  return <div className="flex h-64 items-center justify-center text-xs text-fg-subtle">Loading…</div>;
+interface Route {
+  view: ViewId;
+  labelsMode: LabelsMode;
+  devSection: DeveloperSection;
 }
 
-type TabId = "floor" | "zpl" | "api" | "studio" | "tenants";
+const DEFAULT_ROUTE: Route = { view: "overview", labelsMode: "studio", devSection: "keys" };
+const DEV_SECTIONS = new Set<string>(["keys", "quickstart", "warehouses", "plan"]);
 
-const TABS: Array<{ id: TabId; label: string; short: string; icon: ReactNode; hint: string }> = [
-  { id: "floor", label: "Packing Floor", short: "Floor", icon: <LayoutGrid className="size-3.5" />, hint: "Fleet · dispatch · live job inspector" },
-  { id: "zpl", label: "ZPL & GS1-128 Validator", short: "ZPL", icon: <ScanBarcode className="size-3.5" />, hint: "In-browser compliance checks" },
-  { id: "api", label: "API Playground", short: "API", icon: <Code2 className="size-3.5" />, hint: "Native API + PrintNode shim" },
-  { id: "studio", label: "Label Studio", short: "Studio", icon: <Tag className="size-3.5" />, hint: "Retail compliance label DSL → native ZPL" },
-  { id: "tenants", label: "Orgs, Keys & Billing", short: "Tenants", icon: <Building2 className="size-3.5" />, hint: "B2B2B sub-orgs · scoped API keys · plan usage" },
-];
+function parseHash(rawHash = window.location.hash): Route {
+  const clean = rawHash.replace(/^#\/?/, "").split("?")[0] ?? "";
+  const [head = "", sub = ""] = clean.split("/");
 
-const TAB_IDS = new Set<string>(TABS.map((t) => t.id));
+  if (head === "" || head === "overview" || head === "floor") return DEFAULT_ROUTE;
+  if (head === "labels") {
+    return { view: "labels", labelsMode: sub === "validator" ? "validator" : "studio", devSection: "keys" };
+  }
+  if (head === "studio") return { view: "labels", labelsMode: "studio", devSection: "keys" };
+  if (head === "zpl") return { view: "labels", labelsMode: "validator", devSection: "keys" };
 
-function tabFromHash(): TabId {
-  const h = window.location.hash.replace("#", "").split("?")[0] ?? "";
-  return TAB_IDS.has(h) ? (h as TabId) : "floor";
+  if (head === "developers") {
+    return { view: "developers", labelsMode: "studio", devSection: DEV_SECTIONS.has(sub) ? (sub as DeveloperSection) : "keys" };
+  }
+  if (head === "api") return { view: "developers", labelsMode: "studio", devSection: "quickstart" };
+  if (head === "tenants") return { view: "developers", labelsMode: "studio", devSection: "keys" };
+
+  return DEFAULT_ROUTE;
 }
 
-function Dashboard() {
+function hashFor(route: Route): string {
+  if (route.view === "overview") return "#overview";
+  if (route.view === "labels") return route.labelsMode === "validator" ? "#labels/validator" : "#labels";
+  return route.devSection === "keys" ? "#developers" : `#developers/${route.devSection}`;
+}
+
+function ViewFallback() {
+  return <div className="flex h-64 items-center justify-center text-sm text-muted">Loading…</div>;
+}
+
+function Console() {
   const relay = useRelay();
   const controlPlane = useControlPlane();
-  const actions = useOperatorActions(relay);
   const now = useNow(1000);
-  const [tab, setTab] = useState<TabId>(tabFromHash);
+
+  const [route, setRoute] = useState<Route>(() => parseHash());
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("job"));
-  const [diagnosePrinterId, setDiagnosePrinterId] = useState<string | null>(null);
+  const [selectedPrinterId, setSelectedPrinterId] = useState<string | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
 
-  // Keep ?job=<id> in the URL so an inspector drawer can be shared with a teammate.
+  const inspectJob = useCallback((jobId: string) => {
+    setSelectedPrinterId(null);
+    setSelectedJobId(jobId);
+  }, []);
+
+  const inspectPrinter = useCallback((printerId: string) => {
+    setSelectedJobId(null);
+    setSelectedPrinterId(printerId);
+  }, []);
+
+  const actions = useOperatorActions(relay, inspectJob);
+
+  // Follow optimistic opt_… IDs to their real server job ID so an open inspector never drops.
+  const resolvedJobId = relay.resolveJobId(selectedJobId);
+  useEffect(() => {
+    if (resolvedJobId !== selectedJobId) setSelectedJobId(resolvedJobId);
+  }, [resolvedJobId, selectedJobId]);
+
+  // Keep ?job=<id> shareable in the URL bar without wiping other params.
   useEffect(() => {
     const url = new URL(window.location.href);
-    if (selectedJobId) url.searchParams.set("job", selectedJobId);
+    if (resolvedJobId) url.searchParams.set("job", resolvedJobId);
     else url.searchParams.delete("job");
     window.history.replaceState(null, "", url);
-  }, [selectedJobId]);
+  }, [resolvedJobId]);
 
+  // Sync top-level hash navigation (Header links, browser back/forward, Stripe return URL).
   useEffect(() => {
-    const onHash = () => setTab(tabFromHash());
+    const onHash = () => {
+      const next = parseHash();
+      setRoute((prev) => {
+        if (prev.view !== next.view) {
+          setSelectedPrinterId(null);
+          setSelectedJobId(null);
+        }
+        return next;
+      });
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const selectTab = (id: TabId) => {
-    setTab(id);
+  const navigate = useCallback((next: Route) => {
+    setRoute(next);
     const url = new URL(window.location.href);
-    url.hash = id === "floor" ? "" : id;
+    url.hash = hashFor(next);
     window.history.replaceState(null, "", url);
-  };
+  }, []);
+
+  const setLabelsMode = useCallback(
+    (labelsMode: LabelsMode) => navigate({ ...route, view: "labels", labelsMode }),
+    [navigate, route],
+  );
+  const setDevSection = useCallback(
+    (devSection: DeveloperSection) => navigate({ ...route, view: "developers", devSection }),
+    [navigate, route],
+  );
 
   const relayAvailable = relay.connection === "live" || relay.connection === "polling";
+  const attention = useMemo(
+    () => relay.printers.some((p) => p.telemetry.status !== "online") || relay.jobs.some((j) => isHeld(j.status)),
+    [relay.printers, relay.jobs],
+  );
+  const lastActivityMs = useMemo(() => {
+    if (relay.lastSyncMs && relay.lastEventMs) return Math.max(relay.lastSyncMs, relay.lastEventMs);
+    return relay.lastEventMs ?? relay.lastSyncMs;
+  }, [relay.lastSyncMs, relay.lastEventMs]);
 
-  const { fleet, fleetSource } = useMemo(() => {
-    if (relay.printers.length > 0) return { fleet: relay.printers, fleetSource: "relay" as const };
-    if (!relayAvailable && relay.sim) return { fleet: printersFromSim(relay.sim), fleetSource: "simulator" as const };
-    return { fleet: relay.printers, fleetSource: "none" as const };
-  }, [relay.printers, relay.sim, relayAvailable]);
+  const selectedJob = useMemo(() => relay.jobs.find((j) => j.job_id === resolvedJobId) ?? null, [relay.jobs, resolvedJobId]);
+  const selectedPrinter = useMemo(() => relay.printers.find((p) => p.printer_id === selectedPrinterId) ?? null, [relay.printers, selectedPrinterId]);
 
-  const heldJobs = useMemo(() => relay.jobs.filter((j) => isHeld(j.status)), [relay.jobs]);
-  const selectedJob = useMemo(() => relay.jobs.find((j) => j.job_id === selectedJobId) ?? null, [relay.jobs, selectedJobId]);
-  const closeDrawer = useCallback(() => setSelectedJobId(null), []);
-  const closeDiagnostics = useCallback(() => setDiagnosePrinterId(null), []);
+  const closeJobDrawer = useCallback(() => setSelectedJobId(null), []);
+  const closePrinterDrawer = useCallback(() => setSelectedPrinterId(null), []);
   const closeSetup = useCallback(() => setSetupOpen(false), []);
-  // Resolved from the live fleet each render so the Print Doctor tracks telemetry in real time.
-  const diagnosedPrinter = useMemo(() => fleet.find((p) => p.printer_id === diagnosePrinterId) ?? null, [fleet, diagnosePrinterId]);
 
   return (
-    <div className="min-h-full">
-      <Header
+    <div className="flex min-h-full flex-col bg-canvas text-ink">
+      <TopBar
+        view={route.view}
+        attention={attention}
         connection={relay.connection}
-        lastSyncMs={relay.lastSyncMs}
+        lastActivityMs={lastActivityMs}
         now={now}
-        scale={relay.scale}
+        controlStatus={controlPlane.status}
         sim={relay.sim}
         simReachable={relay.simReachable}
-        onDropParcel={() => actions.dropParcel()}
-        onDisconnectAgent={() => actions.disconnectAgent(6000)}
-        onOpenSetup={() => setSetupOpen(true)}
-        controlStatus={controlPlane.status}
+        printers={relay.printers}
+        actions={actions}
+        onAddPrinter={() => setSetupOpen(true)}
       />
 
-      <div className="border-b border-ink-700 bg-ink-950">
-        <nav className="mx-auto flex max-w-[1480px] items-center gap-1 overflow-x-auto px-6 [scrollbar-width:none]" role="tablist" aria-label="Workspace">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              role="tab"
-              type="button"
-              aria-selected={tab === t.id}
-              title={t.hint}
-              onClick={() => selectTab(t.id)}
-              className={cx(
-                "relative flex h-10 shrink-0 items-center gap-2 whitespace-nowrap px-3 text-[13px] transition-colors",
-                tab === t.id ? "text-fg" : "text-fg-subtle hover:text-fg-muted",
-              )}
-            >
-              {t.icon}
-              <span className="hidden lg:inline">{t.label}</span>
-              <span className="lg:hidden">{t.short}</span>
-              {t.id === "floor" && heldJobs.length > 0 && (
-                <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-bad px-1 font-mono text-[10px] font-semibold text-ink-950 num">
-                  {heldJobs.length}
-                </span>
-              )}
-              {tab === t.id && <span className="absolute inset-x-2 -bottom-px h-px bg-fg" />}
-            </button>
-          ))}
-        </nav>
-      </div>
-
-      <main className="mx-auto max-w-[1480px] px-6 py-5">
-        {tab === "floor" && (
-          <div className="space-y-4">
-            <HoldBanner
-              heldJobs={heldJobs}
-              printers={fleet}
-              alerts={relay.alerts}
-              actions={actions}
-              now={now}
-              onInspect={setSelectedJobId}
-              onDiagnose={setDiagnosePrinterId}
-            />
-            <FleetGrid
-              printers={fleet}
-              source={fleetSource}
-              sim={relay.sim}
-              simReachable={relay.simReachable}
-              relayAvailable={relayAvailable}
-              actions={actions}
-              now={now}
-              onDiagnose={setDiagnosePrinterId}
-            />
-            <QuickDispatch actions={actions} relayAvailable={relayAvailable} />
-            <JobTable jobs={relay.jobs} selectedId={selectedJobId} onSelect={setSelectedJobId} now={now} />
-          </div>
+      <main className="mx-auto w-full max-w-[1200px] flex-1 px-8 py-8">
+        {route.view === "overview" && (
+          <Overview
+            relay={relay}
+            actions={actions}
+            now={now}
+            relayAvailable={relayAvailable}
+            selectedJobId={resolvedJobId}
+            onInspectJob={inspectJob}
+            onInspectPrinter={inspectPrinter}
+            onAddPrinter={() => setSetupOpen(true)}
+          />
         )}
-        {tab === "zpl" && <ZplValidator actions={actions} relayAvailable={relayAvailable} />}
-        {tab === "api" && <ApiPlayground upsertJobs={relay.upsertJobs} relayAvailable={relayAvailable} />}
-        <Suspense fallback={<TabFallback />}>
-          {tab === "studio" && <LabelStudio actions={actions} relayAvailable={relayAvailable} controlPlane={controlPlane} />}
-          {tab === "tenants" && <TenantAdmin controlPlane={controlPlane} printers={fleet} scaleCount={relay.scale ? 1 : 0} now={now} />}
+
+        <Suspense fallback={<ViewFallback />}>
+          {route.view === "labels" && (
+            <Labels mode={route.labelsMode} onModeChange={setLabelsMode} actions={actions} relayAvailable={relayAvailable} controlPlane={controlPlane} />
+          )}
+          {route.view === "developers" && (
+            <Developers
+              section={route.devSection}
+              onSectionChange={setDevSection}
+              relay={relay}
+              relayAvailable={relayAvailable}
+              controlPlane={controlPlane}
+              now={now}
+              onInspectJob={inspectJob}
+            />
+          )}
         </Suspense>
       </main>
 
-      <footer className="mx-auto flex max-w-[1480px] items-center justify-between px-6 pb-6 pt-2 text-[11px] text-fg-faint">
-        <span>SpoolGrid · sub-300ms deterministic edge relay · zero-persistence payloads</span>
-        <span className="font-mono num">
-          {relay.lastEventMs ? `last event ${new Date(relay.lastEventMs).toLocaleTimeString()}` : "awaiting events"}
-        </span>
-      </footer>
-
-      <JobDrawer job={selectedJob} printers={fleet} actions={actions} onClose={closeDrawer} />
-      <DiagnosticsModal
-        printer={diagnosedPrinter}
-        jobs={relay.jobs}
-        actions={actions}
-        relayAvailable={relayAvailable}
-        now={now}
-        onClose={closeDiagnostics}
-        onInspectJob={setSelectedJobId}
-      />
-      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={fleet} scale={relay.scale} now={now} controlPlane={controlPlane} />
+      <JobDrawer job={selectedJob} printers={relay.printers} actions={actions} now={now} onClose={closeJobDrawer} onInspectPrinter={inspectPrinter} />
+      <PrinterDrawer printer={selectedPrinter} jobs={relay.jobs} actions={actions} relayAvailable={relayAvailable} now={now} onClose={closePrinterDrawer} onInspectJob={inspectJob} />
+      <PrinterSetupModal open={setupOpen} onClose={closeSetup} printers={relay.printers} scale={relay.scale} now={now} controlPlane={controlPlane} />
     </div>
   );
 }
@@ -193,7 +199,7 @@ function Dashboard() {
 export function App() {
   return (
     <ToastProvider>
-      <Dashboard />
+      <Console />
     </ToastProvider>
   );
 }

@@ -1,10 +1,10 @@
 import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { computeGs1CheckDigit, scaleZplDpi, validateZpl, type ZplValidationResult } from "@spoolgrid/protocol";
-import { ArrowRightLeft, CheckCircle2, CircleAlert, CircleX, Printer, ScanBarcode, ServerCog, TriangleAlert } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, Printer, TriangleAlert } from "lucide-react";
 import type { OperatorActions } from "../hooks/useOperatorActions";
-import { describeError, relay } from "../lib/api";
+import { explainError, relay } from "../lib/api";
 import { ZPL_PRESETS } from "../lib/samples";
-import { Button, Chip, CopyButton, Label, Panel, PanelHeader, Pill, cx } from "./ui";
+import { Button, Card, Code, CopyButton, Segmented, cx } from "./ui";
 
 type Dpi = 203 | 300;
 
@@ -29,12 +29,19 @@ export function gs1Diagnostics(result: ZplValidationResult): Gs1Diagnostic[] {
   });
 }
 
+const PRESET_LABEL: Record<string, string> = {
+  walmart_sscc: "Valid carton label",
+  corrupt_check: "Wrong check digit",
+  carrier_203: "Carrier label, 203 DPI",
+  narrow_300: "Barcode too narrow",
+};
+
 function CodeEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const gutter = useRef<HTMLDivElement>(null);
   const lines = value.split("\n").length;
   return (
-    <div className="relative flex h-full min-h-[420px] overflow-hidden bg-ink-950 font-mono text-[12px] leading-[20px]">
-      <div ref={gutter} aria-hidden className="w-11 shrink-0 select-none overflow-hidden border-r border-ink-750 py-3 pr-2.5 text-right text-fg-faint num">
+    <div className="relative flex h-full min-h-[440px] overflow-hidden bg-tint font-mono text-xs leading-5">
+      <div ref={gutter} aria-hidden className="num w-11 shrink-0 select-none overflow-hidden border-r border-line py-3 pr-2.5 text-right text-faint">
         {Array.from({ length: lines }, (_, i) => (
           <div key={i}>{i + 1}</div>
         ))}
@@ -49,7 +56,7 @@ function CodeEditor({ value, onChange }: { value: string; onChange: (v: string) 
         onScroll={(e) => {
           if (gutter.current) gutter.current.scrollTop = e.currentTarget.scrollTop;
         }}
-        className="h-full flex-1 resize-none whitespace-pre bg-transparent px-3 py-3 text-fg outline-none placeholder:text-fg-faint"
+        className="h-full flex-1 resize-none whitespace-pre bg-transparent px-3 py-3 text-ink outline-none placeholder:text-faint focus-visible:-outline-offset-2"
         wrap="off"
         placeholder="^XA ... ^XZ"
       />
@@ -62,33 +69,25 @@ function ScaledDiff({ before, after }: { before: string; after: string }) {
   const b = after.split("\n");
   const changed = b.filter((line, i) => line !== a[i]).length;
   return (
-    <div className="grid grid-cols-2 divide-x divide-ink-700">
+    <div className="grid grid-cols-2 divide-x divide-line">
       {[
-        { title: "Source", lines: a, side: "before" as const },
-        { title: "Scaled", lines: b, side: "after" as const },
+        { title: "Original", lines: a, side: "before" as const },
+        { title: "Rescaled", lines: b, side: "after" as const },
       ].map((pane) => (
         <div key={pane.side} className="min-w-0">
-          <div className="flex items-center justify-between border-b border-ink-700 px-3 py-1.5 text-[10.5px] font-medium uppercase tracking-[0.08em] text-fg-subtle">
+          <div className="flex items-center justify-between border-b border-line px-4 py-2 text-xs font-medium text-muted">
             <span>{pane.title}</span>
             {pane.side === "after" && (
-              <span className="normal-case tracking-normal text-fg-faint">
-                <span className="num">{changed}</span> line{changed === 1 ? "" : "s"} rescaled
+              <span className="num font-normal text-subtle">
+                {changed} {changed === 1 ? "line" : "lines"} changed
               </span>
             )}
           </div>
-          <pre className="max-h-[340px] overflow-auto bg-ink-950 py-2 font-mono text-[11px] leading-[18px]">
+          <pre className="max-h-[340px] overflow-auto bg-tint py-2 font-mono text-xs leading-5">
             {pane.lines.map((line, i) => {
               const diff = line !== (pane.side === "after" ? a[i] : b[i]);
               return (
-                <div
-                  key={i}
-                  className={cx(
-                    "px-3",
-                    diff && pane.side === "after" && "bg-ok-soft text-ok",
-                    diff && pane.side === "before" && "bg-bad-soft text-fg-muted",
-                    !diff && "text-fg-subtle",
-                  )}
-                >
+                <div key={i} className={cx("px-4", diff && pane.side === "after" && "bg-ok-soft text-ok-ink", diff && pane.side === "before" && "bg-bad-soft text-bad-ink", !diff && "text-muted")}>
                   {line || " "}
                 </div>
               );
@@ -100,6 +99,7 @@ function ScaledDiff({ before, after }: { before: string; after: string }) {
   );
 }
 
+/** Raw ZPL in, a plain verdict out. Runs entirely in the browser until you print. */
 export function ZplValidator({ actions, relayAvailable }: { actions: OperatorActions; relayAvailable: boolean }) {
   const [presetId, setPresetId] = useState(ZPL_PRESETS[0]!.id);
   const [zpl, setZpl] = useState(ZPL_PRESETS[0]!.zpl);
@@ -107,24 +107,16 @@ export function ZplValidator({ actions, relayAvailable }: { actions: OperatorAct
   const [edgeResult, setEdgeResult] = useState<{ ms: number; valid: boolean | null; error?: string } | null>(null);
   const deferred = useDeferredValue(zpl);
 
-  const { result, validateMs } = useMemo(() => {
-    const t0 = performance.now();
-    const r = validateZpl(deferred);
-    return { result: r, validateMs: performance.now() - t0 };
-  }, [deferred]);
+  const result = useMemo(() => validateZpl(deferred), [deferred]);
   const sourceDpi: Dpi = sourceOverride ?? result.detected_dpi_hint ?? 203;
   const targetDpi: Dpi = sourceDpi === 203 ? 300 : 203;
-  const { scaled, scaleMs } = useMemo(() => {
-    const t0 = performance.now();
-    const out = scaleZplDpi(deferred, sourceDpi, targetDpi);
-    return { scaled: out, scaleMs: performance.now() - t0 };
-  }, [deferred, sourceDpi, targetDpi]);
-  const elapsed = validateMs + scaleMs;
+  const scaled = useMemo(() => scaleZplDpi(deferred, sourceDpi, targetDpi), [deferred, sourceDpi, targetDpi]);
 
   const diagnostics = gs1Diagnostics(result);
   const errors = result.issues.filter((i) => i.severity === "error");
   const warnings = result.issues.filter((i) => i.severity === "warning");
   const preset = ZPL_PRESETS.find((p) => p.id === presetId);
+  const verdict = !result.valid ? "bad" : warnings.length > 0 ? "warn" : "ok";
 
   const loadPreset = (id: string) => {
     const p = ZPL_PRESETS.find((x) => x.id === id);
@@ -140,51 +132,39 @@ export function ZplValidator({ actions, relayAvailable }: { actions: OperatorAct
       const { res, result: edge } = await relay.validateZpl(zpl, sourceDpi, targetDpi);
       setEdgeResult({ ms: res.ms, valid: edge?.valid ?? null });
     } catch (err) {
-      setEdgeResult({ ms: 0, valid: null, error: describeError(err) });
+      setEdgeResult({ ms: 0, valid: null, error: explainError(err) });
     }
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-[17px] font-semibold tracking-[-0.01em] text-fg">ZPL &amp; GS1-128 Compliance Validator</h1>
-          <p className="mt-1 max-w-2xl text-[13px] text-fg-subtle">
-            Runs <code className="font-mono text-fg-muted">validateZpl()</code> and <code className="font-mono text-fg-muted">scaleZplDpi()</code> from{" "}
-            <code className="font-mono text-fg-muted">@spoolgrid/protocol</code> directly in your browser — the exact code the edge relay runs. Nothing leaves this tab until you
-            print.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-ink-900 p-1 ring-1 ring-inset ring-ink-700">
-          {ZPL_PRESETS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => loadPreset(p.id)}
-              className={cx(
-                "h-7 rounded-md px-2.5 text-xs transition-colors",
-                presetId === p.id ? "bg-ink-700 text-fg" : "text-fg-subtle hover:text-fg-muted",
-              )}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <Panel className="overflow-hidden">
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
-          {/* Editor */}
-          <div className="flex min-w-0 flex-col border-b border-ink-700 lg:border-r lg:border-b-0">
-            <div className="flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5">
-              <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-fg">label.zpl</div>
-                <div className="truncate text-[11.5px] text-fg-subtle">{presetId === "custom" ? "Custom ZPL" : preset?.description}</div>
-              </div>
-              <div className="flex items-center gap-1">
-                <CopyButton value={zpl} />
-              </div>
+    <div className="space-y-6">
+      <Card className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <span className="text-xs font-medium text-muted">Try an example</span>
+            <div className="flex flex-wrap gap-1.5">
+              {ZPL_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  aria-pressed={presetId === p.id}
+                  title={p.description}
+                  onClick={() => loadPreset(p.id)}
+                  className={cx(
+                    "inline-flex h-7 items-center rounded-full border px-3 text-xs font-medium transition-transform duration-100 active:scale-[0.98]",
+                    presetId === p.id ? "border-ink bg-ink text-white" : "border-line-strong bg-surface text-ink hover:bg-tint",
+                  )}
+                >
+                  {PRESET_LABEL[p.id] ?? p.label}
+                </button>
+              ))}
             </div>
+          </div>
+          <CopyButton value={zpl} label="Copy ZPL" />
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+          <div className="min-w-0 border-b border-line lg:border-b-0 lg:border-r">
             <CodeEditor
               value={zpl}
               onChange={(v) => {
@@ -195,188 +175,123 @@ export function ZplValidator({ actions, relayAvailable }: { actions: OperatorAct
             />
           </div>
 
-          {/* Results */}
           <div className="flex min-w-0 flex-col">
-            <div
-              className={cx(
-                "flex items-center justify-between gap-3 border-b px-4 py-3",
-                result.valid ? (warnings.length ? "border-warn/25 bg-warn-soft" : "border-ok/25 bg-ok-soft") : "border-bad/25 bg-bad-soft",
-              )}
-            >
-              <div className="flex items-center gap-2.5">
-                {result.valid ? (
-                  warnings.length ? (
-                    <TriangleAlert className="size-5 text-warn" />
-                  ) : (
-                    <CheckCircle2 className="size-5 text-ok" />
-                  )
-                ) : (
-                  <CircleX className="size-5 text-bad" />
-                )}
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">
-                    {result.valid ? (warnings.length ? "Valid with warnings" : "Compliant") : "Rejected"}
-                  </div>
-                  <div className="text-[11.5px] text-fg-subtle">
-                    {errors.length} error{errors.length === 1 ? "" : "s"} · {warnings.length} warning{warnings.length === 1 ? "" : "s"}
-                  </div>
-                </div>
+            <div className={cx("flex items-start gap-3 border-b border-line px-5 py-4", verdict === "ok" ? "bg-ok-soft" : verdict === "warn" ? "bg-warn-soft" : "bg-bad-soft")} role="status">
+              {verdict === "ok" ? <CircleCheck className="mt-0.5 size-5 text-ok-ink" aria-hidden /> : verdict === "warn" ? <TriangleAlert className="mt-0.5 size-5 text-warn-ink" aria-hidden /> : <CircleX className="mt-0.5 size-5 text-bad-ink" aria-hidden />}
+              <div className="min-w-0">
+                <div className="text-base font-semibold text-ink">{verdict === "ok" ? "Ready to print" : verdict === "warn" ? "Prints, with warnings" : "Won't pass compliance"}</div>
+                <p className="num mt-0.5 text-sm text-muted">
+                  {errors.length} {errors.length === 1 ? "error" : "errors"} · {warnings.length} {warnings.length === 1 ? "warning" : "warnings"} · {result.field_count} fields · {result.barcode_count} barcodes
+                  {result.detected_dpi_hint ? ` · written for ${result.detected_dpi_hint} DPI` : ""}
+                </p>
+                {presetId !== "custom" && preset && <p className="mt-1 text-xs text-subtle">{preset.description}</p>}
               </div>
-              <span className="font-mono text-[11px] text-fg-subtle num" title="In-browser validation + DPI scaling time">
-                {elapsed < 1 ? "<1" : elapsed.toFixed(1)} ms · local
-              </span>
             </div>
 
-            <div className="grid grid-cols-3 divide-x divide-ink-700 border-b border-ink-700">
-              <Stat label="Detected DPI" value={result.detected_dpi_hint ? `${result.detected_dpi_hint}` : "—"} hint={result.detected_dpi_hint ? "from ^PW" : "no ^PW"} />
-              <Stat label="Fields" value={String(result.field_count)} hint="^FD … ^FS" />
-              <Stat label="Barcodes" value={String(result.barcode_count)} hint="^B*" />
-            </div>
-
-            <div className="flex-1 space-y-5 overflow-y-auto p-4">
-              <div>
-                <Label className="flex items-center gap-1.5">
-                  <ScanBarcode className="size-3.5" /> GS1 check digits (Mod-10)
-                </Label>
+            <div className="flex-1 space-y-6 px-5 py-4">
+              <section aria-labelledby="gs1-heading">
+                <h3 id="gs1-heading" className="text-sm font-semibold text-ink">
+                  GS1 check digits
+                </h3>
                 {diagnostics.length === 0 ? (
-                  <p className="mt-2 text-xs text-fg-subtle">No GS1-128 SSCC-18 (00) or GTIN-14 (01) application identifiers found in ^FD fields.</p>
+                  <p className="mt-1.5 text-sm text-muted">No SSCC-18 or GTIN-14 barcodes found in this label.</p>
                 ) : (
-                  <ul className="mt-2 divide-y divide-ink-750 rounded-md border border-ink-700">
+                  <ul className="mt-2 divide-y divide-line rounded-lg border border-line">
                     {diagnostics.map((d, i) => (
-                      <li key={`${d.digits}-${i}`} className="flex items-center gap-3 px-3 py-2">
-                        {d.ok ? <CheckCircle2 className="size-4 shrink-0 text-ok" /> : <CircleX className="size-4 shrink-0 text-bad" />}
+                      <li key={`${d.digits}-${i}`} className="flex items-center gap-3 px-3 py-2.5">
+                        {d.ok ? <CircleCheck className="size-4 shrink-0 text-ok-ink" aria-hidden /> : <CircleX className="size-4 shrink-0 text-bad-ink" aria-hidden />}
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-fg">{d.kind}</span>
-                            <Chip>AI ({d.ai})</Chip>
-                          </div>
-                          <div className="mt-1 font-mono text-[12px] text-fg-muted num">
+                          <div className="text-sm font-medium text-ink">{d.kind}</div>
+                          <div className="mt-0.5 truncate font-mono text-xs text-muted">
                             ({d.ai}) {d.digits.slice(0, -1)}
-                            <span className={cx("rounded-sm px-0.5", d.ok ? "bg-ok-soft text-ok" : "bg-bad-soft text-bad")}>{d.digits.slice(-1)}</span>
+                            <span className={cx("rounded-sm px-0.5 font-semibold", d.ok ? "bg-ok-soft text-ok-ink" : "bg-bad-soft text-bad-ink")}>{d.digits.slice(-1)}</span>
                           </div>
                         </div>
-                        <div className="text-right font-mono text-[11px] num">
-                          {d.ok ? (
-                            <span className="text-ok">check {d.actual} ✓</span>
-                          ) : (
-                            <span className="text-bad">
-                              got {d.actual} · expected {d.expected}
-                            </span>
-                          )}
-                        </div>
+                        <span className={cx("num shrink-0 text-xs", d.ok ? "text-ok-ink" : "text-bad-ink")}>{d.ok ? `Check digit ${d.actual} ✓` : `Is ${d.actual}, should be ${d.expected}`}</span>
                       </li>
                     ))}
                   </ul>
                 )}
-              </div>
+              </section>
 
-              <div>
-                <Label>Diagnostics</Label>
+              <section aria-labelledby="issues-heading">
+                <h3 id="issues-heading" className="text-sm font-semibold text-ink">
+                  {result.issues.length === 0 ? "No problems found" : "Problems"}
+                </h3>
                 {result.issues.length === 0 ? (
-                  <p className="mt-2 flex items-center gap-1.5 text-xs text-ok">
-                    <CheckCircle2 className="size-3.5" /> ^XA/^XZ framing, field terminators, check digits and barcode module widths all pass.
-                  </p>
+                  <p className="mt-1.5 text-sm text-muted">Label framing, field endings, check digits and barcode widths all pass.</p>
                 ) : (
-                  <ul className="mt-2 space-y-1.5">
+                  <ul className="mt-2 space-y-2">
                     {result.issues.map((issue, i) => (
-                      <li
-                        key={`${issue.code}-${i}`}
-                        className={cx(
-                          "flex items-start gap-2 rounded-md px-2.5 py-2 ring-1 ring-inset",
-                          issue.severity === "error" ? "bg-bad-soft ring-bad/20" : "bg-warn-soft ring-warn/20",
-                        )}
-                      >
-                        {issue.severity === "error" ? <CircleAlert className="mt-px size-3.5 shrink-0 text-bad" /> : <TriangleAlert className="mt-px size-3.5 shrink-0 text-warn" />}
+                      <li key={`${issue.code}-${i}`} className="flex items-start gap-2.5">
+                        {issue.severity === "error" ? <CircleAlert className="mt-0.5 size-4 shrink-0 text-bad-ink" aria-hidden /> : <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn-ink" aria-hidden />}
                         <div className="min-w-0">
-                          <div className={cx("font-mono text-[11px] font-medium", issue.severity === "error" ? "text-bad" : "text-warn")}>{issue.code}</div>
-                          <div className="mt-0.5 text-xs leading-relaxed text-fg-muted">{issue.message}</div>
+                          <div className="text-sm text-ink">{issue.message}</div>
+                          <Code className="mt-1 inline-block">{issue.code}</Code>
                         </div>
                       </li>
                     ))}
                   </ul>
                 )}
-              </div>
+              </section>
+            </div>
 
-              <div className="flex flex-wrap items-center gap-2 border-t border-ink-700 pt-4">
-                <Button
-                  variant="primary"
-                  icon={<Printer className="size-3.5" />}
-                  disabled={!relayAvailable || !result.valid}
-                  title={!result.valid ? "Fix validation errors before printing" : relayAvailable ? "POST /v1/jobs → Zebra ZD421 (Bench 04), auto-transcoded to 300 DPI" : "Relay offline"}
-                  onClick={() => actions.printZplLive(zpl, sourceDpi)}
-                >
-                  Print Live to Bench 04
-                </Button>
-                <Button variant="ghost" icon={<ServerCog className="size-3.5" />} disabled={!relayAvailable} onClick={crossCheck}>
-                  Cross-check on edge
-                </Button>
-                {edgeResult && (
-                  <span className="text-[11px] text-fg-subtle">
-                    {edgeResult.error ? (
-                      <span className="text-bad">{edgeResult.error}</span>
-                    ) : (
-                      <>
-                        relay says{" "}
-                        <span className={edgeResult.valid ? "text-ok" : edgeResult.valid === false ? "text-bad" : "text-fg-muted"}>
-                          {edgeResult.valid === null ? "ok" : edgeResult.valid ? "valid" : "invalid"}
-                        </span>{" "}
-                        in <span className="num">{edgeResult.ms} ms</span>
-                      </>
-                    )}
-                  </span>
-                )}
-              </div>
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
+              <Button
+                variant="primary"
+                icon={<Printer className="size-4" aria-hidden />}
+                disabled={!relayAvailable || !result.valid}
+                title={!result.valid ? "Fix the errors before printing" : relayAvailable ? "Prints on the Zebra at Bench 4, resized for its 300 DPI printhead" : "The print service isn't reachable right now"}
+                onClick={() => actions.printLabel(zpl, sourceDpi)}
+              >
+                Print to Bench 4
+              </Button>
+              <Button variant="ghost" disabled={!relayAvailable} onClick={crossCheck} title="Runs the same checks on the relay and compares the verdict">
+                Check on the relay
+              </Button>
+              {edgeResult && (
+                <span className="text-xs text-muted" role="status">
+                  {edgeResult.error ? (
+                    <span className="text-bad-ink">{edgeResult.error}</span>
+                  ) : (
+                    <>
+                      Relay agrees: <span className={edgeResult.valid === false ? "font-medium text-bad-ink" : "font-medium text-ok-ink"}>{edgeResult.valid === false ? "invalid" : "valid"}</span> <span className="num">in {edgeResult.ms} ms</span>
+                    </>
+                  )}
+                </span>
+              )}
             </div>
           </div>
         </div>
-      </Panel>
+      </Card>
 
-      <Panel className="overflow-hidden">
-        <PanelHeader
-          icon={<ArrowRightLeft className="size-4" />}
-          title={
-            <span>
-              DPI Transcode Preview · <span className="font-mono num">{sourceDpi}</span> → <span className="font-mono num">{targetDpi}</span> DPI
-            </span>
-          }
-          subtitle="Rescales ^FO/^FT, ^PW/^LL, ^GB, ^BY, ^BC, ^A, ^CF and ^BQ — identical to the relay's auto_transcode step"
-          actions={
-            <>
-              <div className="flex items-center rounded-md bg-ink-850 p-0.5 ring-1 ring-inset ring-ink-700">
-                {([203, 300] as const).map((dpi) => (
-                  <button
-                    key={dpi}
-                    type="button"
-                    onClick={() => setSourceOverride(dpi)}
-                    className={cx("h-6 rounded-[5px] px-2 font-mono text-[11px] num", sourceDpi === dpi ? "bg-ink-700 text-fg" : "text-fg-subtle hover:text-fg-muted")}
-                  >
-                    from {dpi}
-                  </button>
-                ))}
-              </div>
-              <CopyButton value={scaled} label="Copy scaled" />
-            </>
-          }
-        />
+      <Card className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-2.5">
+          <div className="min-w-0">
+            <h2 className="num text-base font-semibold text-ink">
+              Rescaled for a {targetDpi} DPI printhead
+            </h2>
+            <p className="text-sm text-muted">What the relay sends when the label and the printer don't match. Positions, fonts and barcode widths are all resized.</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Segmented
+              ariaLabel="Label was written for"
+              size="sm"
+              value={sourceDpi}
+              onChange={(d) => setSourceOverride(d)}
+              options={[
+                { value: 203, label: <span className="num">From 203</span> },
+                { value: 300, label: <span className="num">From 300</span> },
+              ]}
+            />
+            <CopyButton value={scaled} label="Copy rescaled" />
+          </div>
+        </div>
         <ScaledDiff before={deferred} after={scaled} />
         {result.detected_dpi_hint && sourceOverride && sourceOverride !== result.detected_dpi_hint && (
-          <div className="border-t border-ink-700 px-4 py-2 text-[11.5px] text-warn">
-            <Pill tone="warn">Heads up</Pill> <span className="ml-1.5">^PW suggests this label was authored for {result.detected_dpi_hint} DPI.</span>
-          </div>
+          <div className="num border-t border-line bg-warn-soft px-4 py-2 text-xs text-warn-ink">This label's width setting suggests it was written for {result.detected_dpi_hint} DPI.</div>
         )}
-      </Panel>
-    </div>
-  );
-}
-
-function Stat({ label, value, hint }: { label: string; value: string; hint: string }) {
-  return (
-    <div className="px-4 py-3">
-      <Label>{label}</Label>
-      <div className="mt-1 flex items-baseline gap-1.5">
-        <span className="font-mono text-[18px] font-semibold text-fg num">{value}</span>
-        <span className="text-[11px] text-fg-faint">{hint}</span>
-      </div>
+      </Card>
     </div>
   );
 }
