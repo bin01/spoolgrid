@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { PrinterRecord } from "@spoolgrid/protocol";
 import { ArrowRight, CircleCheck, Loader2, Monitor, RefreshCw, Terminal, Wifi } from "lucide-react";
 import { CONTROL_HTTP, LOCATION_HINT, LOCATION_ID, LOCATION_NAME, RELAY_WS, STATION_ID } from "../config";
@@ -91,47 +91,58 @@ export function PrinterSetupModal({
   const [minting, setMinting] = useState(false);
   const [live, setLive] = useState<LivePairing>(INITIAL_LIVE);
 
-  const mintCode = useCallback(
-    async (silentFallback = false) => {
-      setMinting(true);
-      try {
-        const res = await control.createPairingCode({ location_id: LOCATION_ID, station_id: STATION_ID, location_hint: LOCATION_HINT });
-        setPairing({ code: res.code, expiresAtMs: res.expires_at_ms, source: "live", enrollCommand: res.enroll_command });
-        setLive(INITIAL_LIVE);
-      } catch (err) {
-        setPairing(localSession());
-        setLive(INITIAL_LIVE);
-        if (isControlOffline(err)) {
-          void controlPlane?.recheck();
-        } else if (!silentFallback) {
-          toast.error("Couldn't create a live pairing code", explainError(err));
-        }
-      } finally {
-        setMinting(false);
-      }
-    },
-    [controlPlane, toast],
-  );
+  const recheckRef = useRef(controlPlane?.recheck);
+  recheckRef.current = controlPlane?.recheck;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const mintSeq = useRef(0);
 
-  // Auto-mint a real live pairing code the moment the modal opens.
+  const mintCode = useCallback(async (silentFallback = false) => {
+    const seq = ++mintSeq.current;
+    setMinting(true);
+    try {
+      const res = await control.createPairingCode({ location_id: LOCATION_ID, station_id: STATION_ID, location_hint: LOCATION_HINT });
+      if (seq !== mintSeq.current) return;
+      setPairing({ code: res.code, expiresAtMs: res.expires_at_ms, source: "live", enrollCommand: res.enroll_command });
+      setLive(INITIAL_LIVE);
+    } catch (err) {
+      if (seq !== mintSeq.current) return;
+      setPairing(localSession());
+      setLive(INITIAL_LIVE);
+      if (isControlOffline(err)) {
+        void recheckRef.current?.();
+      } else if (!silentFallback) {
+        toastRef.current.error("Couldn't create a live pairing code", explainError(err));
+      }
+    } finally {
+      if (seq === mintSeq.current) setMinting(false);
+    }
+  }, []);
+
+  // Auto-mint a real live pairing code exactly once each time the modal opens.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      mintSeq.current++;
+      return;
+    }
     setPairing(null);
     setLive(INITIAL_LIVE);
     void mintCode(true);
   }, [open, mintCode]);
 
   // Poll GET /v1/pairing-codes/:code every 2s until claimed or expired.
+  const pairingCode = pairing?.code;
+  const pairingSource = pairing?.source;
   useEffect(() => {
-    if (!open || !pairing || pairing.source !== "live" || live.status !== "pending") return;
+    if (!open || !pairingCode || pairingSource !== "live" || live.status !== "pending") return;
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await control.getPairingCode(pairing.code);
+        const res = await control.getPairingCode(pairingCode);
         if (cancelled) return;
         setLive({ status: res.status, agentId: res.claimed_agent_id ?? null, lastPollMs: Date.now(), pollError: null });
         if (res.status === "claimed") {
-          toast.success(`Bench connected (${res.claimed_agent_id ?? "agent"})`, `Printers at ${stationLabel(STATION_ID)} will appear on your Overview.`);
+          toastRef.current.success(`Bench connected (${res.claimed_agent_id ?? "agent"})`, `Printers at ${stationLabel(STATION_ID)} will appear on your Overview.`);
         }
       } catch (err) {
         if (!cancelled) setLive((l) => ({ ...l, lastPollMs: Date.now(), pollError: explainError(err) }));
@@ -143,7 +154,7 @@ export function PrinterSetupModal({
       cancelled = true;
       clearInterval(id);
     };
-  }, [open, pairing, live.status, toast]);
+  }, [open, pairingCode, pairingSource, live.status]);
 
   const code = pairing?.code ?? "···-···";
   const isLive = pairing?.source === "live";

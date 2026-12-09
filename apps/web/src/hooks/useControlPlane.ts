@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { control } from "../lib/controlApi";
 
 export type ControlStatus = "checking" | "online" | "offline";
@@ -51,5 +51,5 @@ export function useControlPlane(): ControlPlaneView {
     return () => clearInterval(id);
   }, [status, recheck]);
 
-  return { status, environment, lastCheckedMs, recheck };
+  return useMemo(() => ({ status, environment, lastCheckedMs, recheck }), [status, environment, lastCheckedMs, recheck]);
 }
